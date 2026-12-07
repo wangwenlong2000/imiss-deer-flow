@@ -1,5 +1,82 @@
 # CLAUDE.md
 
+## Basic delivery lifecycle guards (2026-11-27)
+
+`citybrain start` verifies the ready installation's root/project/release and
+immutable image inventory, reruns preflight, and compares generated Compose
+against the current site configuration before starting services. Planned bind
+mounts must remain inside the independent site root without symlink redirects.
+Tag replacement or generated-configuration drift fails closed; start is not an
+implicit upgrade. OneCity authentication/history tests disable SQLite automatic
+connections to cover the production database connection lifecycle. Database
+contexts preserve request-owned or transaction-owned connections.
+
+## Isolated dynamic sandbox ownership (2026-11-26)
+
+Single-site sandboxes derive root/project labels from the explicit host data path,
+container prefix and services network. `citybrain stop` validates every candidate's
+labels, recorded and current image ID, exact thread/asset mounts and exclusive
+site network before stopping any writer. It reinspects survivors after graph
+shutdown and stops immutable container IDs. Legacy unlabelled sandboxes are
+refused; names alone never authorize adoption or stopping another site's state.
+
+## Deployment verification and terminal identity (2026-11-26)
+
+`deploy.cli.verification` separates readiness, real account/history isolation,
+and live model/tool scenarios. It requires an explicit successful SSE terminal
+and exact native run status; missing selected-scene data and failed temporary
+account cleanup fail acceptance. The stream producer carries its admitted run ID
+in the terminal queue item, and both normal and clarification `done` frames keep
+it even if supplementary status polling never observes pending/running. OneCity
+passes that ID to its public terminal frame. Regression tests cover fast native
+runs created from response headers or metadata and terminal outcome precedence.
+
+## Business stability and compliance verification (2026-11-25)
+
+`scripts/verify_onecity_business_load.py` exercises disposable registered OneCity users through real authenticated question, upload, SSE and artifact APIs. It records observed queue/response/completion timing, native outcomes, numerical and delivery correctness, Docker resources and host GPU samples. Test account state and raw synthetic answers stay in a private output directory. `verify_onecity_production.py cleanup` also disables exact validation dialog IDs recorded in that state. New private deployment bundles default to 3 workers, 6 pending/running tasks and 2 per user. Validation and measured limitations are in `docs/validation-20261125/README.md`.
+
+OneCity proxies owner-checked task status, cancellation and stream recovery through Gateway. Resume joins an existing native run and validates its admitted query hash, latest-run identity and checkpoint consistency. Legacy runs require the current persisted user query. Cancellation succeeds only after the native status is terminal. Model, timeout and incomplete outcomes take precedence over a pending clarification. Checkpoint-based SSE completion requires the exact native run to be successful.
+
+UploadedFileNormalizer preserves empty, unreadable, unsupported, invalid UTF-8 and truncated extraction outcomes as incomplete units. The engine skips detection on known incomplete units, refuses the request and records its audit. Detector errors also make the overall check incomplete. Upload responses include `compliance.checks`, completion state and audit references for clean and rejected text. OneCity preserves these checks and rejection details in the page. The TF-IDF route-arrow structural pattern is anchored to a token start to avoid quadratic scanning of long tokens. Existing feature values are checked against the 2172-row corpus. The detector budget is checked between detector calls and cannot preempt one running detector.
+
+The OneCity client retries `/resume` at most three times after a confirmed run binding, then retains manual resume/cancel controls. Account changes and terminal outcomes close the stream. HTTP 401/403/404/409/429 stop automatic retry. Final HTTP fault tests use a local OpenAI-compatible 503 endpoint with the actual ChatOpenAI transport; business load uses the configured Qwen model. Full compliance regression metrics use historically exposed development data and retain every single-label/multi-hit difference.
+
+## Unified OneCity repository (2026-11-25)
+
+The OneCity Flask/A2A application and Umi frontend are maintained in `../apps/onecityagent/`, imported with their Git history and local multiuser changes. The repository also includes `origin/fix/street-workflow-20261125` (`b7c46a5`). Keep OneCity's Python 3.13 environment and React 18/Umi dependencies under that application; DeerFlow and the optional street model service retain their own environments.
+
+Root `make onecity-api`, `onecity-coordinator`, `onecity-web` and `onecity-build` run through `scripts/onecity.sh`, which selects the app directory and reads its local `.env`. The `onecity-test` and `onecity-test-client` commands execute existing isolated regressions. `scripts/deploy_onecity_entry.py --source` and `scripts/verify_onecity_multiuser.py --onecity-root` default to the bundled application using paths relative to their script files. `make onecity-verify` requires a backend runtime with Flask, Flask-Login, Peewee and Loguru available for the isolated OneCity fixture. Setup and provenance are in `docs/design/integration-onecity-20261125.md`.
+
+ContextGate's plain-text tool path imports the shared `apply_actions` executor. `tests/test_compliance_gates.py` covers clean pass-through, warning annotation, masking and refusal for plain tool output, alongside structured SkillResult checks.
+
+## Authenticated user isolation (2026-11-12)
+
+The optional `scripts/deploy_onecity_multiuser.py` prepares a private deployment bundle for a separate OneCity Gateway/LangGraph pair without mutating the existing 3328 stack. `prepare` only inspects Docker and reads the live YAML; `start` explicitly creates new named containers and never replaces existing ones. A hashed backend source snapshot and existing venv/assets are read-only, so later development edits do not change running code. A shared new `DEER_FLOW_HOME` must correspond to `DEER_FLOW_HOST_BASE_DIR`, with an additional writable `.langgraph_api` mount because the installed in-memory runtime writes relative to CWD. Dedicated config uses trusted IAM scenes, an absolute private audit/checkpoint path, a distinct sandbox prefix/port and no duplicate IM subscriptions. OneCity source/frontend deployment and URL switching remain separate operations; see `docs/operations/onecity-private-multiuser-deployment.md`. Run `python3 -m unittest discover -s backend/tests -p test_onecity_deployment_plan.py -v` for credential/state/operation boundary checks without Docker.
+
+`GatewayAccessMiddleware` authenticates every `/api/*` request and applies thread ownership and platform administration checks. `GraphAccessMiddleware` protects native APIs, permits owner-scoped reads/cancel/delete and IAM-filtered search, and reserves task creation/state writes for the authenticated Gateway. Internal SDK calls use `app.internal_auth.internal_graph_headers()`; consume the credential before forwarding and never expose it to browsers or graph configuration. IAM deployments automatically require signed run admission. This protects one graph process; distributed admission is not implemented.
+
+Thread metadata and conversation uniqueness use the exact verified `(org_id, user_id, conversation_id)`. `conversation_store.py` and `data_source_store.py` share `${DEER_FLOW_HOME}/gateway.sqlite3` in separate tables. Keep SQLite transactions short and network calls outside them. Data-source JSON migration is one-time and does not assign legacy owners. Data-center permissions use `data_center:<operation>` / `data_center:*`, with independent ownership and server-configured sharing/ES index checks. Global Agent/profile, MCP/channel/router administration requires explicit `platform:admin`.
+
+Memory scope is a thread-bound HMAC assertion built only after IAM authentication. Persisted files, cache, queue, and model-time injection use organization/user/agent namespaces; IAM must never fall back to global memory. Thread uploads and data-source attachments share `thread_upload_transaction` across local workers so rollback cannot overwrite another request. Reject redirected upload files/directories in writes, conversion, rollback and model attachment injection. Access logs omit tokens, query parameters and payloads.
+
+Run `python ../scripts/verify_user_access_runtime.py` in the backend environment for the isolated, deterministic real-LangGraph authorization/concurrency check. Unit/regression suites include `test_api_access_control`, `test_mobile_iam_validation`, `test_mobile_conversation_ownership`, `test_data_center_access`, `test_memory_user_isolation`, `test_onecity_iam` and `test_upload_path_isolation`. Full rollout notes and limitations: `docs/history/user-access-and-concurrency-20261112.md`. The standalone browser and IM task-creation flows still need trusted IAM integration before use in an IAM deployment; preserve legacy behavior only when IAM is unconfigured.
+
+The UI recording fixture is documented in `docs/project-materials/user-access-concurrency-demo.md`. `scripts/serve_user_access_demo.py` supplies isolated test identities and a deterministic CSV graph; `scripts/serve_user_access_demo_frontend.py` serves a temporary copy of the original frontend; `scripts/record_user_access_demo.mjs` drives independent real browser sessions and records assertions; `scripts/render_user_access_demo.mjs` renders a successful timeline. The fixture exercises the real access/admission middleware with two graph workers, four total in-flight slots and one active run per user. Its test-login bridge is not production IAM login, and its graph does not call an LLM or tools.
+
+## Type 7 confidential regression (2026-09-17)
+
+`scripts/build_eval_confidential.py` copies all confidential-targeted records from the three source files, appends fictional boundary examples, and assigns a stable stratified 20/80 development/test split. Use `--evaluate dev` while adjusting rules and `--evaluate test` only after freezing the rule. `latest_metrics.json` records source and rule hashes, Git HEAD, FP/FN IDs, and rule-only configuration. The initial full-corpus exploration occurred before the split request, so the 80% result is not a blind independent acceptance score. Confidential LLM review requires explicit `COMPLIANCE_CONFIDENTIAL_MODEL_NAME` and `COMPLIANCE_CONFIDENTIAL_MODEL_VERSION` settings; prompt version is `confidential-boundary-v2-20260917` and temperature is 0. Without those pins it stays disabled.
+
+## Type 6 text_id regression (2026-09-17)
+
+`scripts/build_eval_text_id.py` copies every text_id row from the statistical-yearbook annotation file and policy-regulation file, adds 20 synthetic positive natural-language cases and 9 generic/anonymous negatives, and deterministically splits by origin and label into 56 development rows and 223 test rows. It evaluates `TextIdDetector(use_llm=False)` and writes split files, a manifest, test-only per-sample scores and trigger entities, and separate development/test metrics to `合规检测/类型6-text_id整改/`. Run `python -m unittest discover -s backend/tests -p test_text_id_type6.py -v` for focused checks. The detector includes `decision_source` and `rule_score` on both rule and LLM decisions; never merge offline rule metrics with a live LLM result. The rule had already been tuned against the full 279-row corpus before this split, so the 223-row test partition is historically exposed and must not be reported as a clean independent holdout. Do not tune on test-partition outcomes.
+
+For the fresh independent batch, run `scripts/text_id_fresh_holdout.py` with actions in order: `prepare`, `development`, `freeze`, `test`. The 100 synthetic rows are distinct in ID and exact content from the earlier 279 rows. The split is frozen before development tuning: 20 development rows and 80 test rows, five development cases per source/label stratum. `frozen_rule.json` records rule, dataset, and partition hashes; test checks rule and dataset hashes. The first frozen test produced TP 40, FP 5, FN 0, TN 35. Keep these five FP cases as test findings; do not revise the rule from them or rerun as if the same test were unseen. LLM and Gate behavior are outside this offline metric.
+
+## Type 3 credential regression (2026-09-17)
+
+`scripts/build_eval_hardcoded_cred_program_code.py` copies all 250 source program-code annotations, adds 20 placeholder negatives and 20 synthetic nonstandard credential positives, then evaluates the delivered hardcoded-credential rule. The generated data and ID-only metrics live in `合规检测/类型3-hardcoded_cred整改/`. The rule now filters placeholder credentials per match and recognizes cloud-token, JWT, private-key and connection-string forms. The type-3 manifest supports InputGate as the primary detector and OutputGate as the model/Skill-output backstop; ContextGate is intentionally not repeated in phase one. The generated score is a development regression, not an independent holdout.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Project Overview
@@ -152,7 +229,7 @@ It creates three synthetic CSV conversations through the original model/tools
 and validates final tables, downloads and pending/running states. It consumes
 model requests; keep its raw SSE/state private and publish only sanitized
 metrics and synthetic CSVs. The real three-conversation validation and follow-up
-results are documented in `docs/concurrency-implementation-20261029.md` at repo root.
+results are documented in `docs/history/concurrency-implementation-20261029.md` at repo root.
 
 `routing/turn_requirements.py` defines the shared per-turn contract consumed by
 structured recognition, dialogue resume, the completion guard and CSV delivery.
@@ -201,10 +278,9 @@ new/changed output can still trigger that same validated presentation path.
 Explicit export cancellations apply, and failed presentation remains a missing
 delivery at completion. Merely mentioning a nonexistent or unchanged file does
 not trigger automatic presentation.
-When the model proposes an identical presentation after a verified delivery and
-all current computation/delivery checks pass, the duplicate is not executed and
-the next model request has no tools and must produce the final answer. A legacy
-two-success history also supports finalization. Do not use this for failed/incomplete work. A run key and message
+When identical presentation succeeds twice and all current computation/delivery
+checks pass, the next model request has no tools and must produce the final
+answer. Do not use this for failed/incomplete work. A run key and message
 boundary prevent old deliveries or tool results being reused when a client
 retains a user-message ID on retry/edit.
 
@@ -353,26 +429,6 @@ Middlewares execute in strict order in `packages/harness/deerflow/agents/lead_ag
 as the authoritative ten-scene registry. Packaged demo scenes are not merged into
 this deployment. Explicit template paths remain available for isolated library
 tests. Scene skill filtering also rejects stale out-of-registry scene labels.
-
-`LoopDetectionMiddleware` resets its bounded observation window in `before_agent`.
-Counts pair canonical call sets with actual ToolMessage content/status digests;
-changed read/poll results are progress, while stable A/B cycles remain bounded.
-Only display descriptions on bash/read_file/ls are excluded from operation identity.
-Skill prepare receipts exclude their generated input_envelope.request_id from
-result identity; a fresh receipt is not evidence of task progress.
-Repeated-result guidance is supplied through model request overrides, not persisted
-state, and does not cache or skip arbitrary commands. Data reads identify complete
-EOF, partial ranges and ranges starting beyond EOF without lifting preview limits.
-`ComputationGuardMiddleware` losslessly decodes only nonempty JSON arrays of string
-paths for available present_files calls before messages enter state. Normal tool,
-path, CSV and compliance checks remain mandatory. If a provider ignores tools=[]
-after verified delivery, remove that unexecuted duplicate draft and retry a terminal
-answer once; never execute its unexpected call or synthesize successful task content.
-Other operations remain available until the model actually proposes the duplicate;
-one file delivery alone does not terminate unrelated remaining work.
-Regressions: `tests/test_tool_progress_regressions.py` plus the loop, turn-contract,
-tool-error and compliance isolation suites.
-
 `skill_router.enabled: false` is
 intentional in this deployment: `SceneSkillFilterMiddleware` filters custom
 skills by the recognized scene without calling the embedding/reranker
@@ -450,11 +506,19 @@ Full-flow regression fixes (`tests/test_full_flow_regressions.py`):
   each `compliance_retract` event to one `反馈智能体` segment containing only the
   safe replacement/refusal. It forwards disposition metadata and suppresses
   the rewritten final answer so JSON and SSE clients do not receive duplicates.
-- `/api/deerflow/mobile/run` accepts explicit `compliance_identity`,
-  `compliance_context`, and `compliance_request` fields (plus their legacy
-  nested forms under `context`). Identity becomes
-  `run_context.compliance_context.user_context`; `compliance_request` is part
-  of LangGraph input/state. Never forward arbitrary client `context` keys.
+- `/api/deerflow/mobile/run` accepts legacy `compliance_identity`,
+  `compliance_context`, and `compliance_request` fields (plus their nested
+  forms under `context`). Treat caller-provided identity and request values as
+  hints. `app/gateway/mobile_iam.py` defines the server-side provider contract:
+  authenticate the bearer credential, authorize the operation, and resolve
+  resource ownership/classification. The gateway builds the trusted request
+  only from that provider result. Without a configured provider, discard the
+  caller's trusted request; `trusted_upstream` mode requires the provider.
+- The IAM `identity_class` vocabulary is sourced from the existing compliance
+  profiles: `ordinary_user`, `internal_operator`, `cross_org_operator`,
+  `publisher`, and `researcher`. These are audit/user categories. Policy scenes
+  remain the existing usage classifications and are derived from authorization,
+  operation, audience, and resource facts.
 - Mobile compliance results from InputGate, ContextGate, and OutputGate are
   normalized to `gate`, `scene`, `violation_types`, `actions`, `audit_ref`,
   `basis`, and `final_disposition`. SSE emits incremental `compliance` events
@@ -498,6 +562,8 @@ Configuration priority:
 2. `DEER_FLOW_EXTENSIONS_CONFIG_PATH` environment variable
 3. `extensions_config.json` in current directory (backend/)
 4. `extensions_config.json` in parent directory (project root - **recommended location**)
+
+When `DEER_FLOW_EXTENSIONS_STATE_PATH` is configured, the release file above can be read-only. Skill enablement overrides and the MCP server collection are written atomically to the separate runtime state file; the effective config merges these sections before resolving environment references. Mount the containing state directory writable only in the Gateway and read-only in LangGraph. Do not copy resolved secret values back into the release config. Cross-process MCP cache invalidation checks both files, including atomic replacements and deletion.
 
 ### Gateway API (`app/gateway/`)
 
@@ -569,10 +635,10 @@ Proxied through nginx: `/api/langgraph/*` → LangGraph, all other `/api/*` → 
 
 - Uses `langchain-mcp-adapters` `MultiServerMCPClient` for multi-server management
 - **Lazy initialization**: Tools loaded on first use via `get_cached_mcp_tools()`
-- **Cache invalidation**: Detects config file changes via mtime comparison
+- **Cache invalidation**: Detects release and runtime state changes, including atomic replacements
 - **Transports**: stdio (command-based), SSE, HTTP
 - **OAuth (HTTP/SSE)**: Supports token endpoint flows (`client_credentials`, `refresh_token`) with automatic token refresh + Authorization header injection
-- **Runtime updates**: Gateway API saves to extensions_config.json; LangGraph detects via mtime
+- **Runtime updates**: Gateway API saves to the writable state file when configured, otherwise updates the legacy combined file; LangGraph detects changes across processes
 
 ### Skills System (`packages/harness/deerflow/skills/`)
 
@@ -657,6 +723,20 @@ test profile, not real IAM authority. Production authorization must use
 `trusted_upstream` and bind actor, resource ownership, operation, audience and
 the IAM decision to the request.
 
+The OneCityAgent IAM adapter is configured with
+`MOBILE_IAM_PROVIDER=app.gateway.onecity_iam:OneCityIAMProvider`,
+`MOBILE_IAM_ENDPOINT=http://<onecity-internal-host>:<A2A_COORDINATOR_PORT>/internal/deerflow/iam`, and
+`MOBILE_IAM_REQUIRED=true`. The Gateway passes the OneCity login token to this
+server-side provider; the OneCityAgent bridge resolves the active account and
+authorizes the requested operation against the owned dialog. `thread_access.py`
+checks persisted thread owner metadata before upload, listing, download, or
+artifact reads. Never trust caller-supplied user, role, owner, or classification
+fields. The adapter credential remains request-scoped and is excluded from
+serialized principal and graph state. See
+`docs/compliance/onecity_deerflow_compliance_contract.md` for setup details.
+The endpoint must reach the Coordinator's internal listener; the IAM bridge is
+not exposed through the public Nginx routes.
+
 Violation detection across three gates, sharing one engine, one detector set and one disposition matrix. **Disabled by default** (`compliance.enabled: false`).
 
 **Layout**:
@@ -680,9 +760,19 @@ Violation detection across three gates, sharing one engine, one detector set and
 
 **Shipped detector**: `model_tfidf_knn` covers violation types 8/9/10 (`video_meta_leak` / `re_identify` / `domain`). Pure-standard-library TF-IDF + kNN; measured `accuracy=0.9821`, `macro_f1=0.9859` on the 0624 test split at ~12 ms/row.
 
+The lightweight `regex_struct_id` and `regex_geo_loc` plugins run without
+Presidio/spaCy. Their text fallbacks cover quoted JSON/YAML identifier fields,
+nested latitude/longitude objects, and GeoJSON coordinate arrays because an
+InputGate query is normalized as a text item rather than parsed into fields.
+For telephone-network coordinates, the geo detector requires the precise
+coordinate to be bound to an object and an explicit time.
+The revised 7.23 policy uses `refuse` for complete type-1 identifiers at the
+public-release InputGate, and `desensitize` at OutputGate. The desensitizer
+already falls back to refusal when no reported risk location can be masked.
+
 **Commands**:
 
-End-to-end verification against the running service (Docker, `http://localhost:3538`) is documented in [docs/compliance-e2e-verification.md](../docs/compliance-e2e-verification.md), including the container operations that are safe and the ones that would destroy the running stack.
+End-to-end verification against the running service (Docker, `http://localhost:3538`) is documented in [docs/compliance/compliance-e2e-verification.md](../docs/compliance/compliance-e2e-verification.md), including the container operations that are safe and the ones that would destroy the running stack.
 
 ```bash
 make compliance-assets                # unpack + SHA256 verify + distribute the delivery package
@@ -694,7 +784,7 @@ make compliance-export-schema         # export the detector contract as JSON Sch
 
 Model weights (`models/compliance/*.json`, 6.7–11.7 MB) are gitignored and rebuilt by `make compliance-assets`.
 
-**Adding a detector**: see [docs/compliance-detector-integration-guide.md](../docs/compliance-detector-integration-guide.md).
+**Adding a detector**: see [docs/compliance/compliance-detector-integration-guide.md](../docs/compliance/compliance-detector-integration-guide.md).
 
 ### Reflection System (`packages/harness/deerflow/reflection/`)
 
@@ -720,6 +810,8 @@ Model weights (`models/compliance/*.json`, 6.7–11.7 MB) are gitignored and reb
 - `skills` - Map of skill name → state (enabled)
 
 Both can be modified at runtime via Gateway API endpoints or `DeerFlowClient` methods.
+
+**AIO sandbox networking**: `sandbox.network` attaches dynamically launched Docker sandboxes to an existing, explicitly named Docker network; `sandbox.extra_hosts` supports validated IP values or `host-gateway`. Both are optional, and explicit settings require the Docker backend. Verify access from inside a real sandbox. Do not rely on fixed bridge IPs.
 
 ### Embedded Client (`packages/harness/deerflow/client.py`)
 
@@ -878,14 +970,20 @@ Small-table data inspection includes every input row up to 20 rows; larger table
 
 Video object analytics exports full CSVs inside the sandbox and returns only a bounded frame preview; do not print complete detection JSON through the shell API (large results are truncated). The event extractor uses output-side FFmpeg seeking for AVI compatibility and rejects zero-frame results. Local integration checks include the original AVI and 125-row lossless export; the original media is not published.
 
+## OneCity adapter queue status (2026-11-12)
+
+Mobile SSE distinguishes `submitted`, `pending`, and `running`. Start the exact-run status poll from LangGraph SDK `on_run_created` (Content-Location response metadata), retaining SSE metadata as a fallback; waiting for the first graph event hides the queued phase. Cancel supplementary polling when the producer ends and preserve `on_disconnect="continue"`. The OneCity bridge consumes streaming lines without a 512-byte buffer. `test_mobile_run_status.py` covers both run-ID paths. The real HTTP integration command is `python scripts/verify_onecity_multiuser.py --onecity-root <OneCity checkout>` in an environment with Flask, Peewee and the backend runtime; it creates isolated SQLite accounts and three deterministic CSV jobs, never imports production app startup or calls a model. Its scheduler limits (2 workers/4 total/1 per user) are fixture settings, independent of production.
+
+`scripts/deploy_onecity_entry.py` backs up the affected OneCity source, compiled UI and launch environments inside the target container, restarts only API/Coordinator, persists the new connection environment and rolls back a failed cutover. `scripts/verify_onecity_production.py` uses disposable ordinary accounts for live auth/thread/file checks and disables them afterward; it does not execute the business graph. Both OneCity Flask servers use `PathOnlyRequestHandler` so default Werkzeug request logging cannot expose GET prompts or nested artifact URLs.
+
+The 2026-11-12 OneCity rollout is recorded in `docs/operations/onecity-private-multiuser-deployment.md`: live entry checks use real disposable registration/login and no model execution. The two private services are active with 3 workers/10 total/2 per-user. The OneCity deployment helper copies assets in place and replaces index.html last because Docker OverlayFS may reject renaming a lower-layer directory; rollback restores the original files and recorded health signature. Keep the original backup separate from intermediate authenticated releases when choosing a rollback target.
+
 ## Local street model deployment
 
 The optional service in `../services/streetmodel` provides the existing ImAge/Qwen embed, rerank and batch APIs on localhost and the Docker bridge at port3130. It owns a separate Python/CUDA environment and model files; do not install its dependencies into backend/.venv. Configure sandbox.environment.STREETMODEL_BASE_URL as `http://172.17.0.1:3130`, then reload idle backend processes for new sandbox environments. The original index is read only during deployment checks; checkpoint and preprocessing compatibility require original image access.
 
-Street candidate images also require `/mnt/nas/streetview_meta` mounted read-only into both the sandbox configuration and the LangGraph container: `view_image` reads on the graph filesystem. The development Compose includes the graph bind; production deployments need the equivalent bind when using this NAS. Existing sandbox containers retain their original mounts, so use a new thread or recreate the specific sandbox after mount changes. The 2026-11-04 recovery evidence in `../docs/street-nas-recovery-20261104.md` covers six same-image Top-1 matches and all twelve returned candidate reads; it does not measure unknown-photo accuracy.
-
-The subsequent real-chat check in `../docs/street-chat-verification-20261104.md` passed known-image coordinates and unmatched-image handling, but found fixed placeholder geocoding scripts, unserved NAS links, incomplete positive-case candidate review, and missing evidence artifacts. A successful graph run does not establish address correctness. Raw provider traces stay under ignored `.runtime/streetmodel/chat-eval-20261104`; the public summary contains only verification results. Candidate downloads should use thread outputs rather than exposing unrestricted host paths.
-
-Geocoding feasibility is recorded in `../docs/street-geocoding-diagnosis-20261104.md`: the existing Baidu key worked for domestic public examples but returned API status240 for a Tokyo reverse query. A Japanese forward-address query returned status0 with a low-quality location outside Japan, so validate coverage and quality as well as HTTP/API status. The street scripts remain placeholders pending implementation; WGS84 street coordinates must not be mixed with default BD09 geocoding results.
+Street candidate images also require `/mnt/nas/streetview_meta` mounted read-only into both the sandbox configuration and the LangGraph container: `view_image` reads on the graph filesystem. The development Compose includes the graph bind; production deployments need the equivalent bind when using this NAS. Existing sandbox containers retain their original mounts, so use a new thread or recreate the specific sandbox after mount changes.
 
 2026-11-25 update: the street scripts now use Photon WGS84 lookups; the preceding diagnosis describes the old implementation. `STREET_GEOCODING_BASE_URL` selects the endpoint. Shared `STREET_GEOCODING_CACHE_DIR` holds a cross-sandbox request lock/rate timestamp; address-result caching lives in each thread workspace. `es_retrieve_topk.py` exports candidate images and `retrieval.json` under thread outputs (explicit `--output-dir`, or automatic inside a sandbox); `finalize_match.py` produces `evidence.json` after visual review and retains index coordinates if address lookup fails. The computation guard verifies successful candidate views, finalization, delivery and exact final download paths. Read-only NAS/local-image roots and the current outputs root restrict artifact I/O. Never broaden the artifact API to arbitrary NAS paths. Run the skill's new `tests/test_street_workflow.py` and `tests/test_street_review_guard.py` alongside existing scene/flow/turn regressions. Raw live traces remain under ignored `.runtime/streetmodel/fixes-20261125-eval`.
+
+Publication notes and reproducible checks: `../docs/releases/20261125-street-workflow.md`. Historical deployment evidence and local benchmark backups are intentionally excluded from this release.

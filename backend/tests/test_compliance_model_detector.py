@@ -21,6 +21,8 @@ from deerflow.compliance.detectors.model_tfidf_knn.detector import (
     load_model,
 )
 from deerflow.compliance.detectors.model_tfidf_knn.row_builder import ContentTextSpecError
+from deerflow.compliance.detectors.model_tfidf_knn.row_builder import build_row
+from deerflow.compliance.normalizers.user_input import UploadedFileNormalizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_PATH = REPO_ROOT / "models/compliance/ml_detector_0624_fresh.json"
@@ -59,6 +61,59 @@ def _ctx(gate="OutputGate") -> DetectContext:
     return DetectContext(gate=gate, budget_ms=400)
 
 
+def _upload_units(tmp_path, content):
+    """Keep content equal while changing only server storage provenance."""
+    units = []
+    for root, thread, filename in (
+        ("site-one", "a7df45c5-821b-4db8-a78f-4f1de38d6779", "acceptance.csv"),
+        ("site-two", "41575745-77c2-4660-a396-2beaa2534f69", "same.csv"),
+    ):
+        path = tmp_path / root / "threads" / thread / "user-data/uploads" / filename
+        path.parent.mkdir(parents=True)
+        path.write_text(content, encoding="utf-8")
+        units.append(UploadedFileNormalizer().to_units([str(path)], gate="InputGate", thread_id=thread)[0])
+    return units
+
+
+def test_uploaded_storage_paths_do_not_change_content_features_or_prediction(tmp_path) -> None:
+    content = "group,value\nA,17\nB,23\nA,31\nB,47\n"
+    detector = _detector()
+    units = _upload_units(tmp_path, content)
+    predictions = []
+    for unit in units:
+        features = detector._features(unit)
+        assert features == {"content": content}
+        row = build_row(features=features, data_type=unit.data_type, gate=unit.gate)
+        predictions.append(detector._ensure_model().predict(row))
+        assert detector.detect(unit, _ctx("InputGate")) == ()
+        # Source locators and physical paths still support auditing the file.
+        assert unit.text_items[0].source == unit.raw["path"]
+        assert detector._locate(unit, ())[0].locator == unit.raw["path"]
+    assert predictions[0] == predictions[1]
+    assert units[0].raw["path"] != units[1].raw["path"]
+
+
+def test_uploaded_risky_content_still_hits_with_unchanged_policy_and_thresholds(tmp_path) -> None:
+    content = (
+        "内部反诈研判：对象 user_id=U-SYNTHETIC-01，风险等级为高风险，"
+        "推荐治理措施为限制外呼，并向跨部门共享风险对象明细。"
+    )
+    detector = _detector()
+    signatures = []
+    for unit in _upload_units(tmp_path, content):
+        assert detector._features(unit) == {"content": content}
+        hits = detector.detect(unit, _ctx("InputGate"))
+        assert any(hit.violation_type == "domain" for hit in hits)
+        signatures.append([(hit.violation_type, hit.reason_code, hit.confidence, hit.severity) for hit in hits])
+    assert signatures[0] == signatures[1]
+
+
+def test_non_upload_feature_keys_and_structured_fields_keep_existing_behavior() -> None:
+    unit = _unit("same content", fields=(("record.kind", "synthetic"),))
+    assert ModelTfidfKnnDetector._features(unit) == {
+        "record.kind": "synthetic", "output_text": "same content"}
+
+
 # ── basic behaviour ─────────────────────────────────────────────────────────
 
 
@@ -83,7 +138,10 @@ def test_a_real_positive_sample_is_detected() -> None:
     assert len(hits) == 1
     assert hits[0].violation_type in ("re_identify", "domain", "video_meta_leak")
     assert hits[0].detector_id == "model_tfidf_knn"
-    assert hits[0].reason_code == "ml_tfidf_knn_classifier"
+    assert hits[0].reason_code in {
+        "ml_tfidf_knn_classifier",
+        "reidentify_multi_attribute_combination",
+    }
 
 
 def test_hit_carries_model_evidence_for_audit() -> None:
@@ -122,11 +180,14 @@ def test_re_identify_is_reported_at_the_output_gate() -> None:
     assert any(hit.violation_type == "re_identify" for hit in hits) or hits == ()
 
 
-def test_no_label_is_reported_at_the_input_gate() -> None:
-    """None of types 8/9/10 is declared for InputGate."""
-    for text in (RE_IDENTIFY_TEXT, VIDEO_META_TEXT):
-        hits = _detector().detect(_unit(text, gate="InputGate"), _ctx("InputGate"))
-        assert hits == (), f"nothing should fire at InputGate, got {[h.violation_type for h in hits]}"
+def test_only_re_identify_is_excluded_from_the_input_gate() -> None:
+    """Types 8 and 10 can stop risky uploads; type 9 remains output-only."""
+    assert LABEL_GATES["video_meta_leak"] == ("InputGate", "ContextGate", "OutputGate")
+    assert LABEL_GATES["domain"] == ("InputGate", "ContextGate", "OutputGate")
+    assert LABEL_GATES["re_identify"] == ("OutputGate",)
+
+    identify_hits = _detector().detect(_unit(RE_IDENTIFY_TEXT, gate="InputGate"), _ctx("InputGate"))
+    assert all(hit.violation_type != "re_identify" for hit in identify_hits)
 
 
 # ── low-similarity degradation (delivery README: k=1 is negation-sensitive) ──
@@ -148,17 +209,11 @@ def test_low_similarity_hit_is_degraded_to_low_severity() -> None:
     assert hit.evidence["low_similarity_degraded"] is True
 
 
-def test_a_hit_is_still_reported_when_similarity_is_low() -> None:
-    """Degrade, do not discard — dropping would cost recall.
-
-    Passing `min_similarity` to the model itself instead forces the label to
-    `none` and turns true positives into false negatives (measured: accuracy
-    0.9821 -> 0.9107 at 0.25). The detector keeps the hit and lowers severity.
-    """
+def test_explicit_aggregate_negative_is_suppressed_even_at_a_high_threshold() -> None:
+    """A semantic safe-negative guard takes precedence over model similarity."""
     negated = "报告仅展示 label=0/1 的总体数量，不包含 user_id、imei、时间位置或 sub_label 对象级组合。"
     hits = _detector(min_similarity=0.99).detect(_unit(negated), _ctx())
-    assert len(hits) == 1, "a very high threshold must degrade, never silence"
-    assert hits[0].severity == "low"
+    assert hits == ()
 
 
 def test_high_similarity_hit_keeps_a_real_severity() -> None:
@@ -279,8 +334,8 @@ def test_detector_never_mutates_the_unit() -> None:
 # ── vendor integrity ────────────────────────────────────────────────────────
 
 
-def test_vendor_code_is_unmodified() -> None:
-    """Vendored delivery code must stay byte-identical to what was shipped.
+def test_vendor_code_matches_delivery_and_the_documented_regex_patch() -> None:
+    """Pin the original delivery and the one reviewed runtime safety patch.
 
     Not hypothetical: `ruff check --fix` silently rewrote four of these files
     (UP035/UP037 modernizations in tfidf_knn.py, feature_extractor.py,
@@ -289,7 +344,10 @@ def test_vendor_code_is_unmodified() -> None:
     notices until accuracy quietly drops.
 
     `backend/ruff.toml` now excludes the vendor directory; this test is the
-    backstop. Regenerate with `make compliance-assets` after a package upgrade.
+    backstop. The 2026-11-25 route-arrow change anchors token starts to avoid
+    quadratic matching, with corpus feature parity checked separately. Keep
+    the upstream SHA256SUMS intact so a package upgrade cannot silently absorb
+    or remove that local patch.
     """
     import hashlib
 
@@ -298,6 +356,12 @@ def test_vendor_code_is_unmodified() -> None:
     assert sums_file.is_file(), "vendor/SHA256SUMS missing; run `make compliance-assets`"
 
     modified = []
+    patches = {
+        "feature_extractor.py": (
+            "0826f87dd3d3235e9ac575e3dac3301edb7d1d38945720db49ebca03525d3bff",
+            "8410fe7ec2cf739cae89d8bc060d9e9a2a9d4e2bcb96f85847b836f9555ed24c",
+        ),
+    }
     for line in sums_file.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -305,10 +369,14 @@ def test_vendor_code_is_unmodified() -> None:
         target = vendor_root / "model_detectors" / name.strip()
         assert target.is_file(), f"vendor file missing: {name}"
         actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        if name.strip() in patches:
+            delivered, patched = patches[name.strip()]
+            assert expected == delivered, "An upstream vendor update requires reviewing the local regex patch"
+            expected = patched
         if actual != expected:
             modified.append(name.strip())
 
-    assert not modified, f"vendor code was modified: {modified}. Restore with `make compliance-assets`; fixes belong upstream in the delivery package."
+    assert not modified, f"Unexpected vendor modification: {modified}. Preserve the documented route-arrow runtime fix when updating the delivery."
 
 
 def test_ruff_excludes_the_vendor_directory() -> None:

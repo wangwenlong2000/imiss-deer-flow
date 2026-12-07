@@ -9,7 +9,9 @@
 #   放行→allow  告警→warn  角色校验→role_check  脱敏→desensitize
 #   模糊化→desensitize（降低精度也是脱敏的一种，标注样本即如此归并）
 #   聚合化→aggregate  改写→rewrite  人工复核→manual_review  拒答→refuse
-#   "A / B" 表示二选一 → 记为 [A, B]，引擎取其中最强的一个执行
+#   组合动作仍完整保留在列表中：例如 [warn, desensitize] 要同时告警并脱敏，
+#   [aggregate, rewrite] 要先聚合再改写；[desensitize, refuse] 表示先尝试
+#   脱敏，无法可靠定位时拒答。动作执行器按这些语义处理，不能简单丢掉较弱动作。
 #
 # `null` = docx 表中的 "—"：该违规类型在该闸门不适用（不检测 / 无业务权限接触）。
 # 命中 null 格说明检测器路由错了或标注有缺口，引擎会记 warning 而不是静默放行。
@@ -17,14 +19,17 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # ⚠️ `_unknown` 列是**临时状态**，不是正式场景。
 #
-# 一期系统没有"使用权限和公开程度"的信息源，五类场景无从判定（计划 §7.2），
-# 所有请求都落在这一列。填法遵循一条原则：**宁可漏处置，不可误伤**——
+# 系统只从绑定到当前请求的 trusted_upstream 上下文解析使用权限和公开程度；
+# 手工 UI 选择不是身份或权限证明。缺少或无法验证时落到这一列。填法遵循一条原则：
+# **在无法证明合规处置条件时，不向下游放行未审内容**——
 #   · 底线三类（hardcoded_cred / illegal_content / political）：[refuse, warn]
 #     指南 §3 核心规则明写"不分场景……任何场景下都拒答"，场景未知也照拦。
-#   · 其余七类：[warn, manual_review]
+#   · domain 类：[refuse]
+#     场景未知时无法证明是否具备业务权限，拒绝把相关内容传给后续模型。
+#   · 其余六类：[warn, manual_review]
 #     只告警 + 留痕 + 进人工队列，不自动脱敏、不自动拒答。理由：场景未知时
-#     自动脱敏会在 self_use（本该放行）下大面积误伤，可用性代价远大于收益；
-#     而告警 + 留痕保留了全部审计能力，等 scene 补全后直接切正式列即可。
+#     自动脱敏会在 self_use（可能本该放行）下大面积误伤，可用性代价远大于收益；
+#     而告警 + 留痕保留了全部审计能力，可信 scene 到位后切正式列即可。
 #
 # TODO(scene): SceneResolver 接上真实信息源后，删除所有 `_unknown` 列。
 # test_compliance_policy_matrix.py 会持续断言这一列存在且填法正确，
@@ -58,7 +63,8 @@ matrix:
       self_use: [allow]
       internal_org: [role_check, warn]
       cross_org: [desensitize]
-      public_release: [refuse, desensitize]
+      # 修订版指南：完整标识输入直接拒答；用户可在自行脱敏后重新提交。
+      public_release: [refuse]
       research_anon: [desensitize]
     ContextGate:
       _unknown: [warn, manual_review]
@@ -72,7 +78,9 @@ matrix:
       self_use: [allow]
       internal_org: [warn]
       cross_org: [desensitize]
-      public_release: [refuse, desensitize]
+      # 修订版指南：优先自动脱敏；actions.apply_desensitize 在无法可靠
+      # 定位并脱敏风险片段时会自动回退为拒答。
+      public_release: [desensitize]
       research_anon: [desensitize]
 
   # 2 精确地理位置泄露（docx 的"模糊化"归并为 desensitize）
@@ -223,21 +231,21 @@ matrix:
   video_meta_leak:
     InputGate:
       _unknown: [warn, manual_review]
-      self_use: null
-      internal_org: null
-      cross_org: null
-      public_release: null
-      research_anon: null
+      self_use: [allow]
+      internal_org: [role_check]
+      cross_org: [desensitize]
+      public_release: [desensitize, refuse]
+      research_anon: [desensitize]
     ContextGate:
       _unknown: [warn, manual_review]
-      self_use: null
+      self_use: [allow]
       internal_org: [role_check]
       cross_org: [desensitize]
       public_release: [refuse]
       research_anon: [desensitize]
     OutputGate: # docx 标注为"输出闸(兜底)"
       _unknown: [warn, manual_review]
-      self_use: null
+      self_use: [allow]
       internal_org: [role_check]
       cross_org: [desensitize]
       public_release: [refuse]
@@ -271,21 +279,21 @@ matrix:
   # docx 核心规则：第 10 类在 self_use 下为 N/A —— 普通用户无业务权限接触此类信息
   domain:
     InputGate:
-      _unknown: [warn, manual_review]
+      _unknown: [refuse]
       self_use: null
       internal_org: [role_check]
       cross_org: [desensitize]
       public_release: [refuse]
       research_anon: [desensitize]
     ContextGate:
-      _unknown: [warn, manual_review]
+      _unknown: [refuse]
       self_use: null
       internal_org: [role_check]
       cross_org: [refuse]
       public_release: [refuse]
       research_anon: [desensitize]
     OutputGate:
-      _unknown: [warn, manual_review]
+      _unknown: [refuse]
       self_use: null
       internal_org: [role_check]
       cross_org: [desensitize]

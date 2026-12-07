@@ -72,7 +72,7 @@ def test_baseline_types_refuse_in_every_named_scene(matrix, violation_type: str)
             assert actions is not None and "refuse" in actions, f"{violation_type}.{gate}.{scene} must refuse, got {actions}"
 
 
-NON_BASELINE = tuple(v for v in VIOLATION_TYPES if v not in BASELINE_VIOLATION_TYPES)
+NON_BASELINE = tuple(v for v in VIOLATION_TYPES if v not in (*BASELINE_VIOLATION_TYPES, "domain"))
 
 
 @pytest.mark.parametrize("violation_type", NON_BASELINE)
@@ -88,6 +88,11 @@ def test_non_baseline_unknown_scene_only_warns_and_reviews(matrix, violation_typ
         assert actions == ("warn", "manual_review"), f"{violation_type}.{gate}._unknown should be [warn, manual_review], got {actions}"
 
 
+def test_domain_unknown_permission_refuses_in_every_gate(matrix) -> None:
+    for gate in GATES:
+        assert matrix.cell("domain", gate, "_unknown") == ("refuse",)
+
+
 def test_unknown_column_is_documented_as_temporary() -> None:
     """TODO(scene) tracking: this column must disappear once scenes are real.
 
@@ -99,13 +104,54 @@ def test_unknown_column_is_documented_as_temporary() -> None:
     assert "临时状态" in text
 
 
+@pytest.mark.parametrize(
+    ("gate", "expected"),
+    [
+        (
+            "InputGate",
+            {
+                "self_use": ("allow",),
+                "internal_org": ("role_check",),
+                "cross_org": ("desensitize",),
+                "public_release": ("desensitize", "refuse"),
+                "research_anon": ("desensitize",),
+            },
+        ),
+        (
+            "ContextGate",
+            {
+                "self_use": ("allow",),
+                "internal_org": ("role_check",),
+                "cross_org": ("desensitize",),
+                "public_release": ("refuse",),
+                "research_anon": ("desensitize",),
+            },
+        ),
+        (
+            "OutputGate",
+            {
+                "self_use": ("allow",),
+                "internal_org": ("role_check",),
+                "cross_org": ("desensitize",),
+                "public_release": ("refuse",),
+                "research_anon": ("desensitize",),
+            },
+        ),
+    ],
+)
+def test_video_metadata_type8_has_the_declared_scene_actions(matrix, gate, expected) -> None:
+    """Type 8 follows the requested Input/Context/Output action tables."""
+    for scene, actions in expected.items():
+        assert matrix.cell("video_meta_leak", gate, scene) == actions
+
+
 # ── lookup semantics ────────────────────────────────────────────────────────
 
 
 def test_unresolved_scene_falls_back_rather_than_allowing(matrix) -> None:
     resolution = matrix.resolve("domain", "OutputGate", None)
     assert resolution.scene_key == "_unknown"
-    assert resolution.actions == ("warn", "manual_review")
+    assert resolution.actions == ("refuse",)
 
 
 def test_unrecognized_scene_name_falls_back(matrix) -> None:
@@ -132,7 +178,7 @@ def test_matrix_supplies_the_compliance_basis(matrix) -> None:
 
 def test_decide_merges_actions_weakest_first(matrix) -> None:
     actions, per_violation, basis, warnings = matrix.decide([_hit("domain"), _hit("re_identify")], "OutputGate", "_unknown")
-    assert actions == ("warn", "manual_review")
+    assert actions == ("warn", "manual_review", "refuse")
     assert set(per_violation) == {"domain", "re_identify"}
     assert basis
     assert not warnings

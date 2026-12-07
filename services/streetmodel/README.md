@@ -36,9 +36,9 @@ Images can be submitted as inline base64/data URLs. Qwen additionally supports t
 
 ## Verification
 
-The deployed configuration and actual CUDA/sandbox results are recorded in [the 2026-11-04 deployment report](../../docs/street-embedding-deployment-20261104.md).
+Deployment results and limitations are summarized in [the release notes](../../docs/releases/20261125-street-workflow.md).
 
-The NAS subsequently recovered. Read-only mounts into the graph and sandbox are required to inspect retrieved originals; six known-index originals passed same-image Top-1 retrieval and old-vector comparison in [the NAS recovery check](../../docs/street-nas-recovery-20261104.md). Existing sandboxes must be recreated to gain new mounts.
+The NAS subsequently recovered. Read-only mounts into the graph and sandbox are required to inspect retrieved originals; six known-index originals passed same-image Top-1 retrieval and old-vector comparison in [the release notes](../../docs/releases/20261125-street-workflow.md). Existing sandboxes must be recreated to gain new mounts.
 
 ```bash
 .runtime/streetmodel/venv/bin/python -m pytest -q services/streetmodel/tests

@@ -1,9 +1,9 @@
 """InputGate — check the user query as it enters the system.
 
-Phase 1 ships the plumbing, not the detectors. The three model detectors this
-work owns (types 8/9/10) do not declare ``InputGate``, and types 1-7 belong to
-other owners. So with the shipped configuration this middleware runs, finds
-nothing, and returns ``None`` — which is the expected outcome, not a bug.
+The gate uses the shared detector registry. Type 8 and type 10 may run here,
+but type 8 is restricted to structured output produced by preprocessing an
+uploaded image/video; a natural-language query is not a type-8 media source.
+Type 9 remains output-only, while types 1-7 use their own registered rules.
 
 What it does provide is the mounting point and the joint judgement, so a detector
 added later needs no engine change.
@@ -36,13 +36,15 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.runtime import Runtime
 
 from deerflow.agents.thread_state import ThreadState
-from deerflow.compliance.actions import REFUSAL_TEXT
+from deerflow.compliance.actions import REFUSAL_TEXT, apply_actions, has_terminal_refusal
 from deerflow.compliance.contract import UNKNOWN_SCENE_KEY, IntentInfo, UserContext
 from deerflow.compliance.normalizers.user_input import UploadedFileNormalizer, UserInputNormalizer
 from deerflow.compliance.runtime import (
     FAIL_CLOSED_NOTICE,
+    INCOMPLETE_SCAN_NOTICE,
     compliance_context,
     decision_check,
+    decision_types,
     failure_decision,
     gate_config,
     gate_enabled,
@@ -168,13 +170,49 @@ class ComplianceInputGateMiddleware(AgentMiddleware[ThreadState]):
                 content=FAIL_CLOSED_NOTICE,
             )
 
-        if "refuse" in decision.actions:
+        if decision.diagnostics.truncated:
+            return self._block(
+                decision,
+                scene_resolution.to_dict() if has_scene_context else None,
+                content=INCOMPLETE_SCAN_NOTICE,
+            )
+
+        if self._input_refusal_is_terminal(decision):
             # Guide action 10: terminate the request before the model runs.  The
             # refusal is also stamped with the same durable metadata contract as
             # OutputGate retractions, so the frontend renders its structured,
             # destructive compliance card instead of treating this as ordinary
             # assistant Markdown.
             return self._block(decision, scene_resolution.to_dict() if has_scene_context else None)
+
+        # InputGate dispositions are effective on the request itself.  Merely
+        # recording `desensitize`/`aggregate` and then letting the original
+        # HumanMessage continue would make the policy metadata cosmetic: the
+        # model would still receive the sensitive query.  The same action
+        # executor is used by OutputGate so fallback and compound-action
+        # semantics stay identical across gates.
+        replacement = apply_actions(query, decision.actions, decision.hits)
+        if replacement is not None:
+            if replacement == REFUSAL_TEXT:
+                # A requested transformation could not be applied safely.  Do
+                # not send the raw query onward just because the matrix cell
+                # did not spell out `refuse` as a separate action.
+                return self._block(decision, scene_resolution.to_dict() if has_scene_context else None)
+            update_messages = self._replace_last_user_message(state, replacement)
+            if update_messages is None:
+                return self._block(
+                    decision,
+                    scene_resolution.to_dict() if has_scene_context else None,
+                    content=FAIL_CLOSED_NOTICE,
+                )
+            update: dict[str, Any] = {
+                "messages": update_messages,
+                "compliance_input_result": decision_check(decision),
+            }
+            if has_scene_context:
+                update[SCENE_CONTEXT_KEY] = scene_resolution.to_dict()
+            return update
+
         update: dict[str, Any] = {"compliance_input_result": decision_check(decision)}
         if has_scene_context:
             update[SCENE_CONTEXT_KEY] = scene_resolution.to_dict()
@@ -215,6 +253,25 @@ class ComplianceInputGateMiddleware(AgentMiddleware[ThreadState]):
         )
 
     @staticmethod
+    def _input_refusal_is_terminal(decision: ComplianceDecision) -> bool:
+        """Keep explicit InputGate refusals from becoming silent rewrites.
+
+        Type 1's public-input cell is documented as "reject the complete
+        identifier; resubmit after sanitizing", so its matrix order is
+        ``refuse, desensitize``.  Type 8's input cell is the opposite workflow:
+        ``desensitize, refuse`` means automatic media masking with refusal only
+        when masking fails.  Preserve that distinction while still making all
+        baseline refusals terminal.
+        """
+        if has_terminal_refusal(decision.actions, decision.per_violation_actions):
+            return True
+        for cell_actions in decision.per_violation_actions.values():
+            cell = tuple(cell_actions)
+            if "refuse" in cell and cell and cell[0] == "refuse":
+                return True
+        return False
+
+    @staticmethod
     def _block(
         decision: ComplianceDecision,
         scene_context: dict[str, Any] | None = None,
@@ -231,6 +288,7 @@ class ComplianceInputGateMiddleware(AgentMiddleware[ThreadState]):
             "transient_exposure_possible": False,
             "actions": list(decision.actions),
             "violation_types": sorted({hit.violation_type for hit in decision.hits}),
+            **decision_types(decision),
             "audit_ref": decision.audit_ref,
             "basis": list(decision.basis),
             "notice": notice,
@@ -255,16 +313,59 @@ class ComplianceInputGateMiddleware(AgentMiddleware[ThreadState]):
 
     @staticmethod
     def _last_user_text(state: AgentState) -> str | None:
+        message = ComplianceInputGateMiddleware._last_user_message(state)
+        if message is None:
+            return None
+        content = message.content
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts = [b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
+            if parts:
+                return "\n".join(parts).strip()
+        return None
+
+    @staticmethod
+    def _last_user_message(state: AgentState) -> HumanMessage | None:
         for message in reversed((state or {}).get("messages") or []):
+            if isinstance(message, HumanMessage):
+                return message
+        return None
+
+    @staticmethod
+    def _replace_last_user_message(state: AgentState, content: str) -> list[Any] | None:
+        """Replace the latest user text while retaining non-text media blocks."""
+        messages = list((state or {}).get("messages") or [])
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
             if not isinstance(message, HumanMessage):
                 continue
-            content = message.content
-            if isinstance(content, str) and content.strip():
-                return content.strip()
-            if isinstance(content, list):
-                parts = [b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str)]
-                if parts:
-                    return "\n".join(parts).strip()
+            replacement: Any = content
+            if isinstance(message.content, list):
+                blocks: list[Any] = []
+                replaced_text = False
+                for block in message.content:
+                    if isinstance(block, dict) and isinstance(block.get("text"), str):
+                        if replaced_text:
+                            blocks.append({**block, "text": ""})
+                        else:
+                            blocks.append({**block, "text": content})
+                            replaced_text = True
+                    elif isinstance(block, str):
+                        if replaced_text:
+                            blocks.append("")
+                        else:
+                            blocks.append(content)
+                            replaced_text = True
+                    else:
+                        blocks.append(block)
+                if replaced_text:
+                    replacement = blocks
+            try:
+                messages[index] = message.model_copy(update={"content": replacement})
+            except AttributeError:  # pragma: no cover - legacy LangChain
+                messages[index] = HumanMessage(content=replacement, id=message.id)
+            return messages
         return None
 
 
@@ -292,6 +393,7 @@ def scan_upload_paths(paths: list[str], *, thread_id: str | None = None, engine:
         thread_id=thread_id,
         budget_ms=config.budget_ms,
         max_units=config.max_units,
+        audit_clean=True,
         origin={"kind": "uploaded_files", "count": len(paths)},
     )
 

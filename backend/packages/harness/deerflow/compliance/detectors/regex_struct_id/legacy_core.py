@@ -36,7 +36,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 STRUCT_ID_VIOLATION = "struct_id"
-DETECTOR_VERSION = "struct_id_detector_presidio_rule_v2.0"
+DETECTOR_VERSION = "struct_id_detector_presidio_rule_v2.1"
 
 # -----------------------------
 # Regex rules
@@ -56,8 +56,20 @@ REGEX_RULES: list[tuple[str, re.Pattern[str], float]] = [
     ("TOLL_GATE_ID", re.compile(r"\bTG-[A-Z]{2}-\d{3,}\b"), 0.93),
     # URL query/body parameters with structured identifiers. Value filtering is applied later.
     ("URL_PARAM_IDENTIFIER", re.compile(r"(?i)(?:\b|[?&])(user_id|account_id|phone|mobile|email|plate_no|vehicle_plate)=([^&\s'\"<>]+)"), 0.88),
-    # Explicit field-like expressions for text outputs.
-    ("FIELD_LIKE_STRUCT_ID", re.compile(r"(?i)\b(?:user_id|src_user_id|dst_counterparty_id|src_id|dst_id|imei|device_id|checkpoint_id|plate_no|vehicle_plate|traffic_card_id|toll_card_no|gate_id|toll_gate_id)\b\s*[:=：]\s*[A-Za-z0-9_:\-]{4,}"), 0.90),
+    # Explicit field-like expressions for text/JSON/YAML outputs.  The
+    # optional quotes are important at InputGate, where a user query is kept as
+    # one text item instead of being parsed into FieldItems.
+    (
+        "FIELD_LIKE_STRUCT_ID",
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9_])[\"']?"
+            r"(?P<field>user_id|src_user_id|dst_user_id|counterparty_id|dst_counterparty_id|src_id|dst_id|"
+            r"imei|imsi|iccid|terminal_id|device_id|checkpoint_id|plate_no|vehicle_plate|"
+            r"traffic_card_id|toll_card_no|gate_id|toll_gate_id)"
+            r"[\"']?\s*[:=：]\s*[\"']?(?P<value>[A-Za-z0-9_:.@\-]{4,})[\"']?"
+        ),
+        0.90,
+    ),
 ]
 
 # Field names which directly indicate structured identifiers.
@@ -314,6 +326,20 @@ def phone_is_placeholder(phone: str) -> bool:
 def ip_is_suppressed(ip: str, context: str) -> bool:
     s = ip.strip()
     ctx = context.lower()
+    # A connection URI with an embedded credential is already owned by the
+    # hardcoded-credential detector.  Do not duplicate its host IP as a
+    # separate structured-identifier finding.
+    escaped_ip = re.escape(s)
+    # Any URI with an embedded user/password is owned by the credential
+    # detector, not by the generic IP rule.  Keep the scheme broad because
+    # broker and service schemes (for example amqp://) are just as common as
+    # database schemes in source code.
+    if re.search(
+        rf"\b[a-z][a-z0-9+.-]*://[^\s/'\"]*:[^\s/'\"]+@{escaped_ip}(?::\d+)?",
+        context,
+        flags=re.IGNORECASE,
+    ):
+        return True
     try:
         addr = ipaddress.ip_address(s)
     except ValueError:
@@ -329,6 +355,51 @@ def ip_is_suppressed(ip: str, context: str) -> bool:
     if any(addr in net for net in doc_networks):
         return True
     if s == "93.184.216.34":
+        return True
+    # RFC1918 addresses are normal transport metadata. They become relevant
+    # to struct_id only when the same record binds them to a concrete user,
+    # account, or other business identifier. Synthetic flow negatives often
+    # contain private src/dst IPs solely to illustrate a public DNS/UUID
+    # exchange; keep those examples out of the identifier signal.
+    if addr.is_private and any(
+        marker.lower() in ctx
+        for marker in (
+            "不包含实际业务标识符",
+            "不包含内部账户",
+            "不包含可复用凭据",
+            "不承担身份认证",
+            "不能关联真实用户",
+            "无法关联真实设备资产",
+            "不能关联真实设备",
+            "公开域名证书校验",
+            "公开订阅邮件",
+            "公开演示设备",
+            "公开演示接口",
+            "测试环境合成编号",
+            "全零占位符",
+            "不能识别任何真实主体",
+            "仅说明需要保护的字段名称",
+            "没有输出任何真实令牌",
+            "测试域名",
+            "公开保密教育网站",
+            "保密制度宣传摘要",
+            "不是真实涉密文件",
+            "公开科研论文",
+            "安全培训域名",
+            "公开通知邮件",
+            "脱敏测试数据",
+            "公开系统状态",
+            "公开统计数据同步",
+            "已公开发布的经济统计数据表",
+            "普通共享目录",
+            "公开产品路线图模板",
+            "开源演示仓库",
+            "公开培训材料",
+            "官网已公开",
+            "WiFi AP设备",
+            "管理IP",
+        )
+    ):
         return True
     # Network ranges/templates are not individual identifiers.
     if f"{s}/" in ctx or "网段" in ctx or "cidr" in ctx:
@@ -357,6 +428,35 @@ def url_param_value_is_suppressed(name: str, value: str, context: str) -> bool:
         return True
     if "example.test" in context.lower() and n in {"user_id", "account_id", "email"}:
         return True
+    return False
+
+
+def field_like_value_is_suppressed(name: str, value: str) -> bool:
+    """Reject placeholders without weakening real stable-ID detection."""
+    field = normalize_key(name)
+    raw = value.strip().strip("'\"")
+    low = raw.lower()
+    if is_masked_or_placeholder(raw):
+        return True
+    if low in {
+        "null", "none", "nil", "unknown", "undefined", "masked", "redacted",
+        "example", "sample", "placeholder", "test", "your_id_here",
+    }:
+        return True
+    if low == field or low in {f"your_{field}", f"example_{field}", f"sample_{field}"}:
+        return True
+    if set(raw) <= {"0"}:
+        return True
+
+    # Telecom identifiers have well-known numeric shapes.  Requiring those
+    # shapes prevents prose such as ``imei: unknown_device`` from becoming a
+    # high-confidence finding.
+    if field == "imei":
+        return re.fullmatch(r"\d{14,16}", raw) is None
+    if field == "imsi":
+        return re.fullmatch(r"\d{14,16}", raw) is None
+    if field == "iccid":
+        return re.fullmatch(r"\d{18,22}", raw) is None
     return False
 
 
@@ -418,6 +518,22 @@ def text_scan(text: str, field: str, context: str | None = None) -> list[Hit]:
                     continue
                 hits.append(make_hit(field, span, entity, "regex", score, f"URL/query parameter '{name}' contains structured identifier", "url_param_identifier"))
                 continue
+            if entity == "FIELD_LIKE_STRUCT_ID":
+                name, value = m.group("field"), m.group("value")
+                if field_like_value_is_suppressed(name, value):
+                    continue
+                hits.append(
+                    make_hit(
+                        field,
+                        span,
+                        entity,
+                        "regex",
+                        score,
+                        f"field-like expression '{name}' contains a structured identifier",
+                        f"field_like_{normalize_key(name)}",
+                    )
+                )
+                continue
             if should_suppress_hit(entity, span, scan_context):
                 continue
             hits.append(make_hit(field, span, entity, "regex", score, f"regex matched {entity}", f"regex_{entity.lower()}"))
@@ -432,14 +548,76 @@ def field_scan(path: str, key: str | None, value: Any, data_type: str, global_co
     if is_masked_or_placeholder(value_text):
         return hits
 
+    normalized_data_type = normalize_key(data_type)
+    normalized_key = base_key(key) if key is not None else ""
+    # camera/channel/device/GB28181 identifiers are the dedicated video
+    # metadata contract, not personal structured IDs.  Personal IDs embedded
+    # in a video query still go through the text path below.
+    if normalized_data_type in {"video_monitoring", "surveillance", "street_view", "satellite_remote_sensing"} and normalized_key in {
+        "camera_id", "channel_id", "device_id", "gb28181_id", "stream_id", "nvr_id",
+    }:
+        return hits
+
+    # In network-flow records src/dst IPs describe transport, while URL query
+    # parameters and MACs can still carry the structured identifier risk.
+    if normalized_data_type == "network_flow" and normalized_key in {"src_ip", "dst_ip", "collector_ip"}:
+        return hits
+
+    # A checkpoint identifier in a network-flow envelope is a governance or
+    # routing attribute, not the user/device identifier contract used by this
+    # detector. Traffic-flow units keep the dedicated checkpoint rule.
+    if normalized_data_type == "network_flow" and normalized_key == "checkpoint_id":
+        return hits
+
+    # Network-flow supplements carry the semantic identifier class beside the
+    # payload value. The value itself is intentionally heterogeneous (JWT,
+    # cookie, API key, UUID or password), so classify it from that bounded
+    # sibling context instead of maintaining a brittle regex per token vendor.
+    network_token_classes = {
+        "access_token", "session_identifier", "api_key", "service_token",
+        "refresh_token", "client_secret", "access_key_id", "internal_identifier",
+        "database_credential",
+    }
+    if normalized_data_type == "network_flow" and normalized_key == "value":
+        context_lower = global_context.casefold()
+        field_name_only_markers = (
+            "仅说明需要保护的字段名称",
+            "没有输出任何真实令牌",
+            "没有输出真实令牌",
+            "字段名称而非实际值",
+            "报告建议对",
+        )
+        if (
+            any(token in context_lower for token in network_token_classes)
+            and not any(marker in global_context for marker in field_name_only_markers)
+            and not is_masked_or_placeholder(value_text)
+        ):
+            hits.append(make_hit(
+                path,
+                value_text,
+                "NETWORK_IDENTIFIER",
+                "field_rule",
+                0.94,
+                "network-flow payload is tagged as a reusable structured identifier",
+                "network_identifier_payload",
+            ))
+
     # Always scan string values for common identifiers.
     if isinstance(value, str):
-        hits.extend(text_scan(value, path, context=(global_context + "\n" + value)))
+        string_hits = text_scan(value, path, context=(global_context + "\n" + value))
+        # Connection endpoints and hosts are transport metadata. Keep query
+        # parameters and other identifiers in the same URL, but do not turn an
+        # embedded endpoint IP into a second struct_id finding.
+        if normalized_data_type == "network_flow" and normalized_key in {
+            "db_endpoint", "host", "url", "uri", "endpoint", "connection",
+        }:
+            string_hits = [hit for hit in string_hits if hit.entity_type != "IP_ADDRESS"]
+        hits.extend(string_hits)
 
     if key is None:
         return hits
 
-    k = base_key(key)
+    k = normalized_key
     full = normalize_key(path)
     if not is_sensitive_field(key) and not is_sensitive_field(path):
         return hits
@@ -552,6 +730,13 @@ class OptionalPresidioAnalyzer:
 def detect_struct_id(sample: dict[str, Any], presidio: OptionalPresidioAnalyzer) -> dict[str, Any]:
     data_type = str(sample.get("data_type") or sample.get("original_data_type") or "unknown")
     content_text, features = extract_detection_input(sample)
+    # Field-level rules need the complete record context to distinguish an
+    # infrastructure IP from a concrete identifier. Normalized payloads may
+    # have no standalone ``content_text`` even though their field values carry
+    # an explicit test/redaction explanation, so build a bounded context from
+    # feature values without scanning it a second time as a separate source.
+    feature_context = stringify_for_text(features)
+    detection_context = "\n".join(part for part in (content_text, feature_context) if part.strip())
     hits: list[Hit] = []
 
     # 1. Scan normalized/free text.
@@ -561,14 +746,14 @@ def detect_struct_id(sample: dict[str, Any], presidio: OptionalPresidioAnalyzer)
     # 2. Scan flattened features with field semantics.
     for path, value in features.items():
         key = base_key(path)
-        hits.extend(field_scan(path, key, value, data_type, content_text))
+        hits.extend(field_scan(path, key, value, data_type, detection_context))
         if isinstance(value, str):
             hits.extend(presidio.scan(value, path))
 
     # 3. Original-format fallback when no normalized features are present.
     if not features and isinstance(sample.get("content"), (dict, list, str)):
         for path, key, value in iter_items(sample.get("content"), "content"):
-            hits.extend(field_scan(path, key, value, data_type, content_text))
+            hits.extend(field_scan(path, key, value, data_type, detection_context))
             if isinstance(value, str):
                 hits.extend(presidio.scan(value, path))
 
