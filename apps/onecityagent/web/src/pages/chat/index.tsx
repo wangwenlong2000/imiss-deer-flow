@@ -1,8 +1,8 @@
 import defaultPng from '@/assets/picture/default.png';
 import { ReactComponent as ChatAppCube } from '@/assets/picture/shenglue.svg';
 import RenameModal from '@/components/rename-modal';
+import { ChatSearchParams } from '@/constants/chat';
 import {
-  useClickDialogCard,
   useFetchNextDialogList,
   useGetChatSearchParams,
 } from '@/hooks/chat-hooks';
@@ -101,7 +101,6 @@ const Chat = () => {
   const [loading, setLoading] = useState<boolean>(false);
   const { onRemoveDialog } = useDeleteDialog();
   const { onRemoveConversation } = useDeleteConversation();
-  const { handleClickDialog } = useClickDialogCard();
   const { dialogId, conversationId } = useGetChatSearchParams();
   const queryClient = useQueryClient();
   const routeLocation = useLocation();
@@ -171,6 +170,18 @@ const Chat = () => {
       return itemMode === currentChatEntryMode;
     });
   }, [dialogList, currentChatEntryMode]);
+
+  useEffect(() => {
+    const firstDialogId = visibleDialogList[0]?.dialog_id;
+    const { pathname, search, hash } = history.location;
+    if (dialogLoading || !firstDialogId || pathname !== '/chat') return;
+
+    const params = new URLSearchParams(search);
+    if (params.has(ChatSearchParams.DialogId)) return;
+
+    params.set(ChatSearchParams.DialogId, firstDialogId);
+    history.replace({ pathname, search: `?${params.toString()}`, hash });
+  }, [dialogLoading, routeLocation.search, visibleDialogList]);
 
   useEffect(() => {
     if (typeof window === 'undefined') {

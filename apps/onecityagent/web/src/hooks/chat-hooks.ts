@@ -22,7 +22,7 @@ import { message } from 'antd';
 import dayjs, { Dayjs } from 'dayjs';
 import { has, set } from 'lodash';
 import { useCallback, useMemo, useState } from 'react';
-import { history, useSearchParams } from 'umi';
+import { useSearchParams } from 'umi';
 
 //#region logic
 
@@ -83,8 +83,6 @@ export const useGetChatSearchParams = () => {
 //#region dialog
 
 export const useFetchNextDialogList = () => {
-  const { handleClickDialog } = useClickDialogCard();
-  const { dialogId, isNew } = useGetChatSearchParams();
   const {
     data,
     isFetching: loading,
@@ -96,38 +94,10 @@ export const useFetchNextDialogList = () => {
     staleTime: 0,
     refetchOnMount: true,
     refetchOnWindowFocus: false,
-    queryFn: async (context) => {
+    queryFn: async () => {
       // 添加500ms延迟
       await new Promise<void>((resolve) => setTimeout(resolve, 500));
       const { data } = await chatService.listDialog();
-      if (data.code === 0) {
-        const list: IDialog[] = data.data.dialogs || [];
-        // The shared sidebar also fetches this list on the CityBrain page.
-        // Its dialogId belongs to that page and must retain its current route.
-        const isOnChatPage = window.location.pathname === '/chat';
-
-        if (isOnChatPage) {
-          const regex = /dialogId=([^&]+)/;
-          const match = window.location.search.match(regex);
-          if (list.length > 0) {
-            if (
-              match &&
-              dialogId &&
-              list.find(
-                (x) => x.dialog_id === dialogId && match[1] === x.dialog_id,
-              )
-            ) {
-              history.push(`/chat?dialogId=${match[1] || dialogId}`);
-            } else {
-              history.push(`/chat?dialogId=${list[0].dialog_id}`);
-            }
-          } else if (isOnChatPage) {
-            // 只在已经在chat页面且没有对话时才保持在chat页面
-            history.push(`/chat`);
-          }
-        }
-      }
-
       return data?.data?.dialogs ?? [];
     },
   });

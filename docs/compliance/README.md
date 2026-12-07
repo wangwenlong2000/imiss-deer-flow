@@ -17,6 +17,7 @@
 
 ## 测试与评测
 
+- [合规检测系统架构与评测说明.md](合规检测系统架构与评测说明.md)：架构图、固定样例测试方法、数据及闸口分布、现有回归成绩与验收边界。
 - [compliance-e2e-verification.md](compliance-e2e-verification.md)
 - [compliance-evaluation-strategy-issues.md](compliance-evaluation-strategy-issues.md)
 - [README.md](../../合规检测/README.md)

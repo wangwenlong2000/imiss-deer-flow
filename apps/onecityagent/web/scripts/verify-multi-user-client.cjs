@@ -126,11 +126,9 @@ async function verifyDialogRoute() {
   let query;
   const navigations = [];
   const hookBindings = {
-    useClickDialogCard: () => ({}),
-    useGetChatSearchParams: () => ({ dialogId: 'citybrain-synthetic' }),
     useQuery: (options) => { query = options.queryFn; return { data: [] }; },
-    chatService: { listDialog: async () => ({ data: { code: 0, data: { dialogs: [{ dialog_id: 'citybrain-synthetic' }] } } }) },
-    history: { push: (url) => navigations.push(url) },
+    chatService: { listDialog: async () => ({ data: { code: 0, data: { dialogs: [{ dialog_id: 'first-dialog' }] } } }) },
+    history: { push: (url) => navigations.push(url), replace: (url) => navigations.push(url) },
     window: { location: { pathname: '/city-brain', search: '?dialogId=citybrain-synthetic' } },
     setTimeout: (callback) => callback(),
   };
@@ -140,11 +138,11 @@ async function verifyDialogRoute() {
   const createHook = new Function(...Object.keys(hookBindings), `${code}\nreturn useFetchNextDialogList;`);
   const useFetchNextDialogList = createHook(...Object.values(hookBindings));
   useFetchNextDialogList();
-  await query();
+  assert.deepEqual(await query(), [{ dialog_id: 'first-dialog' }]);
   assert.deepEqual(navigations, [], 'Sidebar list fetch must retain the CityBrain route');
   hookBindings.window.location.pathname = '/chat';
   await query();
-  assert.deepEqual(navigations, ['/chat?dialogId=citybrain-synthetic'], 'Chat keeps its existing selected-dialog behavior');
+  assert.deepEqual(navigations, [], 'Sidebar list fetch must not replace a missing Chat dialog');
 }
 
 global.window = new EventTarget();
