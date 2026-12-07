@@ -166,3 +166,7 @@ outputs/skill-tests/
 /task1_intent_sse_redacted.log
 /task2_scene_sse_redacted.log
 /type12_outputgate_sse_redacted.log
+
+# Local street embedding runtime and downloaded model weights
+/.runtime/streetmodel/
+/models/streetmodel/

@@ -5,9 +5,9 @@ arguments indefinitely until the recursion limit kills the run.
 
 Detection strategy:
   1. After each model response, hash the tool calls (name + args).
-  2. Track recent hashes in a sliding window.
-  3. If the same hash appears >= warn_threshold times, inject a
-     "you are repeating yourself — wrap up" system message (once per hash).
+  2. Track hashes and actual result digests in a per-run sliding window.
+  3. Give the model transient feedback after identical completed results,
+     then warn at warn_threshold to reuse results and continue remaining work.
   4. If it appears >= hard_limit times, strip all tool_calls from the
      response so the agent is forced to produce a final text answer.
 """
@@ -21,7 +21,7 @@ from typing import override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.runtime import Runtime
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,9 @@ def _hash_tool_calls(tool_calls: list[dict]) -> str:
         normalized.append(
             {
                 "name": tc.get("name", ""),
-                "args": tc.get("args", {}),
+                # The display label does not change the operation being run.
+                "args": {k: v for k, v in tc.get("args", {}).items()
+                         if k != "description" or tc.get("name") not in {"bash", "read_file", "ls"}},
             }
         )
 
@@ -63,8 +65,9 @@ def _hash_tool_calls(tool_calls: list[dict]) -> str:
 
 _WARNING_MSG = (
     "[LOOP DETECTED] You are repeating the same tool calls. "
-    "Stop calling tools and produce your final answer now. "
-    "If you cannot complete the task, summarize what you accomplished so far."
+    "Reuse successful results already in the conversation and continue the remaining task. "
+    "For errors, correct the arguments or use an alternative approach instead of resending the same call. "
+    "Do not claim unfinished work is complete."
 )
 
 _HARD_STOP_MSG = (
@@ -101,12 +104,89 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self.max_tracked_threads = max_tracked_threads
         self._lock = threading.Lock()
         # Per-thread tracking using OrderedDict for LRU eviction
-        self._history: OrderedDict[str, list[str]] = OrderedDict()
-        self._warned: dict[str, set[str]] = defaultdict(set)
+        self._history: OrderedDict[str, list[tuple[str, str | None]]] = OrderedDict()
+        self._warned: dict[str, set[tuple[str, str | None]]] = defaultdict(set)
+
+    @override
+    def before_agent(self, state: AgentState, runtime: Runtime) -> None:
+        self.reset(self._get_thread_id(runtime))
+
+    @override
+    async def abefore_agent(self, state: AgentState, runtime: Runtime) -> None:
+        self.before_agent(state, runtime)
+
+    @staticmethod
+    def _result_digest(call: dict, message: ToolMessage) -> str:
+        content = message.content
+        if call["name"] == "invoke_skill" and call.get("args", {}).get("mode") == "prepare" and isinstance(content, str):
+            try:
+                prepared = json.loads(content)
+            except ValueError:
+                prepared = None
+            if isinstance(prepared, dict) and prepared.get("status") == "prepared" and isinstance(prepared.get("input_envelope"), dict):
+                # A newly generated receipt ID is not new work or new evidence.
+                prepared["input_envelope"].pop("request_id", None)
+                content = prepared
+        return hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+
+    def _completed_calls(self, state: AgentState) -> list[tuple[str, str, list[str]]]:
+        """Observe actual results within this run/turn, without caching execution."""
+        messages = state.get("messages", [])
+        boundary = (state.get("output_baseline") or {}).get("after_message_id")
+        start = next((i + 1 for i, m in enumerate(messages) if boundary and m.id == boundary), None)
+        if start is None:
+            start = next((i + 1 for i in range(len(messages) - 1, -1, -1)
+                          if isinstance(messages[i], HumanMessage) and not messages[i].name
+                          and not messages[i].additional_kwargs.get("internal")), 0)
+        messages = messages[start:][-self.window_size * 8:]
+        results = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
+        completed = []
+        for message in messages:
+            if not isinstance(message, AIMessage) or not message.tool_calls:
+                continue
+            calls = message.tool_calls
+            if not all(call["id"] in results for call in calls):
+                continue
+            # Associate each result with its operation, independently of call IDs
+            # and parallel completion order. Changing polling/read results is progress.
+            observations = sorted((
+                _hash_tool_calls([call]), results[call["id"]].status,
+                self._result_digest(call, results[call["id"]]),
+            ) for call in calls)
+            digest = hashlib.sha256(json.dumps(observations).encode()).hexdigest()
+            completed.append((_hash_tool_calls(calls), digest, [call["name"] for call in calls]))
+        return completed
+
+    def _feedback_request(self, request):
+        completed = self._completed_calls(request.state)
+        if not completed:
+            return request
+        call_hash, digest, names = completed[-1]
+        if sum(h == call_hash and d == digest for h, d, _ in completed) < 2:
+            return request
+        feedback = SystemMessage(
+            name="tool_progress_feedback",
+            content=(
+                "工具执行反馈：本轮已有相同参数的调用返回相同结果。涉及工具："
+                + ", ".join(sorted(set(names)))
+                + "。成功结果请直接复用，继续尚未完成的步骤；参数错误请按工具要求修正JSON类型或字段。"
+                "不要重新开始任务或原样重试相同操作。只有文件、查询条件或任务状态发生变化时才重新核验；"
+                "需要轮询时使用合理间隔。文件已完整读取或已核验交付时，直接使用已有内容完成分析和答复。"
+            ),
+        )
+        return request.override(messages=[*request.messages, feedback])
+
+    @override
+    def wrap_model_call(self, request, handler):
+        return handler(self._feedback_request(request))
+
+    @override
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._feedback_request(request))
 
     def _get_thread_id(self, runtime: Runtime) -> str:
         """Extract thread_id from runtime context for per-thread tracking."""
-        thread_id = runtime.context.get("thread_id")
+        thread_id = (runtime.context or {}).get("thread_id")
         if thread_id:
             return thread_id
         return "default"
@@ -141,6 +221,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         thread_id = self._get_thread_id(runtime)
         call_hash = _hash_tool_calls(tool_calls)
+        completed = self._completed_calls(state)
+        digest = next((d for h, d, _ in reversed(completed) if h == call_hash), None)
+        observation = (call_hash, digest)
 
         with self._lock:
             # Touch / create entry (move to end for LRU)
@@ -151,11 +234,14 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 self._evict_if_needed()
 
             history = self._history[thread_id]
-            history.append(call_hash)
+            if digest is not None:
+                # Attribute the first attempt when its result becomes available.
+                history[:] = [observation if item == (call_hash, None) else item for item in history]
+            history.append(observation)
             if len(history) > self.window_size:
                 history[:] = history[-self.window_size:]
 
-            count = history.count(call_hash)
+            count = history.count(observation)
             tool_names = [tc.get("name", "?") for tc in tool_calls]
 
             if count >= self.hard_limit:
@@ -172,8 +258,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             if count >= self.warn_threshold:
                 warned = self._warned[thread_id]
-                if call_hash not in warned:
-                    warned.add(call_hash)
+                if observation not in warned:
+                    warned.add(observation)
                     logger.warning(
                         "Repetitive tool calls detected — injecting warning",
                         extra={

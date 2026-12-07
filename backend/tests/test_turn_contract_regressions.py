@@ -646,6 +646,7 @@ def test_duplicate_delivery_cannot_finalize_incomplete_or_invalid_work(tmp_path,
     elif problem == "changed":
         path.write_text('{"changed":true}')
     assert not ComputationGuardMiddleware._ready_after_duplicate_delivery(runtime.state, requirements_from_context(runtime.state["intent_context"]))
+    assert not ComputationGuardMiddleware._ready_after_duplicate_delivery(runtime.state, requirements_from_context(runtime.state["intent_context"]), messages[1].tool_calls)
 
 
 def test_reused_user_message_id_cannot_reuse_a_previous_runs_computation():

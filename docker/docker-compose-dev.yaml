@@ -172,6 +172,8 @@ services:
       # Preserve the .venv built during Docker image build — mounting the full backend/
       # directory above would otherwise shadow it with the (empty) host directory.
       - langgraph-venv:/app/backend/.venv
+      # view_image reads candidate originals inside the graph process.
+      - /mnt/nas/streetview_meta:/mnt/nas/streetview_meta:ro
       - ../config.yaml:/app/config.yaml
       - ../extensions_config.json:/app/extensions_config.json
       - ../skills:/app/skills
@@ -195,6 +197,7 @@ services:
     working_dir: /app
     environment:
       - CI=true
+      - DEER_FLOW_MAX_INFLIGHT_RUNS=${DEER_FLOW_MAX_INFLIGHT_RUNS:-10}
       # The .env file contains host paths; use the mounted container paths here.
       - DEER_FLOW_CONFIG_PATH=/app/config.yaml
       - DEER_FLOW_EXTENSIONS_CONFIG_PATH=/app/extensions_config.json

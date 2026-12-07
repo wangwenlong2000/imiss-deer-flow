@@ -1,6 +1,7 @@
 """Check current-turn execution and verified delivery before a terminal answer."""
 
 import json
+import re
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -46,13 +47,34 @@ class ComputationGuardMiddleware(AgentMiddleware[ThreadState]):
             return response
         names = {tool.get("name") if isinstance(tool, dict) else tool.name for tool in request.tools}
         last = response.result[-1]
-        message = last.model_copy(update={"response_metadata": {**last.response_metadata, "_can_present_files": "present_files" in names}})
+        calls = []
+        for call in last.tool_calls:
+            args = call.get("args", {})
+            if call["name"] == "present_files" and "present_files" in names and isinstance(args.get("filepaths"), str):
+                try:
+                    paths = json.loads(args["filepaths"])
+                except ValueError:
+                    paths = None
+                if isinstance(paths, list) and paths and all(isinstance(path, str) for path in paths):
+                    # Lossless decoding only; normal tool/path/compliance validation
+                    # still runs. Persist the executed arguments for evidence checks.
+                    call = {**call, "args": {**args, "filepaths": paths}}
+            calls.append(call)
+        finalize = ComputationGuardMiddleware._finalizing_delivery(
+            request.state, requirements_from_context(request.state.get("intent_context"))
+        )
+        message = last.model_copy(update={"tool_calls": calls, "response_metadata": {
+            **last.response_metadata, "_can_present_files": "present_files" in names,
+            "delivery_finalization": finalize and not names,
+        }})
         return replace(response, result=[*response.result[:-1], message])
 
     @classmethod
     def _delivery_message(cls, state, last, requirements, turn):
         intent = state.get("intent_context") or {}
         baseline = state.get("output_baseline") or {}
+        if cls._street_review_gaps(turn):
+            return None
         if not last.response_metadata.get("_can_present_files") or not requirements.allow_tools:
             return None
         if not baseline.get("source") or baseline["source"] != intent.get("_source_message_key"):
@@ -129,19 +151,33 @@ class ComputationGuardMiddleware(AgentMiddleware[ThreadState]):
                 + json.dumps(context, ensure_ascii=False)
             ),
         ))
-        finalize = cls._ready_after_duplicate_delivery(request.state, requirements)
+        finalize = cls._finalizing_delivery(request.state, requirements)
         if finalize:
-            messages.append(SystemMessage(content="本轮所需文件已核验登记，实际计算也已有结果；相同文件展示已成功重复两次。现在直接给出最终答复，逐项交付用户要求的结果、函数返回值和下载路径。只使用本轮已有工具结果，不再重复工具操作；无证据的部分明确说明未完成。"))
+            messages.append(SystemMessage(content="本轮所需文件已核验登记，实际计算也已有结果；不要再次展示相同文件。现在直接给出最终答复，逐项交付用户要求的结果、函数返回值和下载路径。只使用本轮已有工具结果，不再重复工具操作；无证据的部分明确说明未完成。"))
         # Auto tool choice works with thinking on/off. A bounded corrective
         # retry still verifies evidence; never send a provider-incompatible
         # forced choice to conceal missing execution or delivery.
         return request.override(messages=messages, tools=request.tools if requirements.allow_tools and not finalize else [], tool_choice=None)
 
     @classmethod
-    def _ready_after_duplicate_delivery(cls, state, requirements):
+    def _finalizing_delivery(cls, state, requirements):
+        if cls._ready_after_duplicate_delivery(state, requirements):
+            return True
+        return any(
+            isinstance(m, SystemMessage) and m.name == "delivery_finalization_retry"
+            and cls._ready_after_duplicate_delivery(state, requirements, m.additional_kwargs.get("delivery_calls", []))
+            for m in cls._current_turn(state)
+        )
+
+    @classmethod
+    def _ready_after_duplicate_delivery(cls, state, requirements, proposed_calls=None):
         if not (requirements.required_artifact_types or requirements.required_csv_metrics or cls._promised_paths(state)):
             return False
         turn = cls._current_turn(state)
+        if cls._video_review_gaps(turn):
+            return False
+        if cls._street_review_gaps(turn):
+            return False
         if requirements.requires_computation and not cls._has_execution(turn):
             return False
         if cls._missing_delivery(state, requirements):
@@ -153,6 +189,11 @@ class ComputationGuardMiddleware(AgentMiddleware[ThreadState]):
                 call = calls.get(message.tool_call_id)
                 if call and call["name"] == "present_files":
                     successes[json.dumps(call["args"], sort_keys=True, ensure_ascii=False)] += 1
+        if proposed_calls is not None:
+            return bool(proposed_calls) and all(
+                call["name"] == "present_files" and successes[json.dumps(call["args"], sort_keys=True, ensure_ascii=False)] >= 1
+                for call in proposed_calls
+            )
         return any(count >= 2 for count in successes.values())
 
     @hook_config(can_jump_to=["model", "end"])
@@ -185,6 +226,88 @@ class ComputationGuardMiddleware(AgentMiddleware[ThreadState]):
                 if message.status != "error" and text and not text.startswith(("Error", "Traceback", "usage:")):
                     return True
         return False
+
+    @staticmethod
+    def _video_review_gaps(turn):
+        """A successful video plan must execute its event review, then inspect its frames."""
+        payloads = []
+        calls = {call["id"]: call for m in turn if isinstance(m, AIMessage) for call in m.tool_calls}
+        viewed = set()
+        for message in turn:
+            if not isinstance(message, ToolMessage) or message.status == "error":
+                continue
+            if message.name == "view_image" and str(message.content).startswith("Successfully read image"):
+                call = calls.get(message.tool_call_id, {})
+                viewed.add(call.get("args", {}).get("image_path"))
+            if message.name == "bash":
+                try:
+                    data = json.loads(str(message.content))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(data, dict):
+                    payloads.append(data)
+        planned = any(p.get("skill") == "city-video-intelligence" and p.get("status") == "success"
+                      and "single-video-event-analysis" in p.get("recommended_skill_chain", []) for p in payloads)
+        if not planned:
+            return []
+        plans = [p for p in payloads if p.get("skill") == "city-video-intelligence"]
+        if all(p.get("follow_up_question") for p in plans) and not any(
+            p.get("skill") in {"frame-sampling", "single-video-event-analysis"} for p in payloads
+        ):
+            return []  # Asking for the missing source is a valid terminal response.
+        reviews = [p for p in payloads if p.get("skill") == "single-video-event-analysis"]
+        if not reviews:
+            return ["视频事件计划尚未执行 single-video-event-analysis/scripts/run.py；不能仅用 frame-sampling 代替"]
+        if reviews[-1].get("status") != "success":
+            return []  # Concrete dependency failures can be reported without further visual review.
+        frames = reviews[-1].get("data", {}).get("frames", [])
+        missing = [f for f in frames if f.get("image_uri") not in viewed]
+        if not frames or missing:
+            return [f"视频事件审阅帧尚未全部通过 view_image 核验（未审阅 {len(missing)}/{len(frames)}）；按返回的 image_uri 审阅并引用 frame_id 与相对时间"]
+        return []
+
+    @staticmethod
+    def _street_review_gaps(turn, answer=None):
+        """Street retrieval must inspect actual candidates and deliver final evidence."""
+        calls = {call['id']: call for message in turn if isinstance(message, AIMessage) for call in message.tool_calls}
+        viewed, delivered, payloads = set(), set(), []
+        for message in turn:
+            if not isinstance(message, ToolMessage) or message.status == 'error':
+                continue
+            call = calls.get(message.tool_call_id, {})
+            if message.name == 'view_image' and str(message.content).startswith('Successfully read image'):
+                viewed.add(call.get('args', {}).get('image_path'))
+            if message.name == 'present_files' and str(message.content).startswith('Successfully presented files'):
+                delivered.update(call.get('args', {}).get('filepaths', []))
+            if message.name == 'bash':
+                try:
+                    data = json.loads(str(message.content))
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(data, dict) and data.get('skill') == 'location-matcher':
+                    payloads.append(data)
+        retrievals = [p for p in payloads if p.get('status') in {'candidates_ready', 'no_candidates'}]
+        if not retrievals:
+            return []
+        missing = {path for p in retrievals for path in p.get('candidate_images', [])} - viewed
+        gaps = []
+        if missing:
+            gaps.append('街景候选尚未全部通过view_image查看：' + '、'.join(sorted(missing)))
+        latest = retrievals[-1].get('manifest_path')
+        finalized = [p for p in payloads if p.get('manifest_path') == latest and p.get('status') in {'matched', 'unmatched', 'unverified'}]
+        if not finalized:
+            gaps.append('街景审阅后须运行finalize_match.py --manifest ' + str(latest) + '，匹配用--matched-id，否则用--no-match，均填写--reason；再present_files交付返回的files')
+        elif set(finalized[-1].get('files', [])) - delivered:
+            gaps.append('街景证据或候选图片尚未通过present_files交付：' + '、'.join(sorted(set(finalized[-1]['files']) - delivered)))
+        if answer:
+            from urllib.parse import unquote
+            referenced = {unquote(path) for path in re.findall(r'\]\(<?(/mnt/user-data/outputs/[^\s)>]+)>?\)', str(answer))}
+            if referenced - delivered:
+                gaps.append('最终下载链接必须逐字使用present_files已交付的路径，不能翻译或改写文件名；错误路径：'
+                            + '、'.join(sorted(referenced - delivered)) + '；实际已交付：' + '、'.join(sorted(delivered)))
+            if re.search(r'\]\(<?/mnt/nas/', str(answer)):
+                gaps.append('NAS源路径不能作为用户下载链接；使用已交付的本会话outputs图片路径')
+        return gaps
 
     @classmethod
     def _promised_paths(cls, state):
@@ -224,10 +347,23 @@ class ComputationGuardMiddleware(AgentMiddleware[ThreadState]):
             return None
         if last.additional_kwargs.get("refusal"):
             return None
+        requirements = requirements_from_context(intent)
+        duplicate_delivery = last.tool_calls and cls._ready_after_duplicate_delivery(state, requirements, last.tool_calls)
+        if last.tool_calls and (last.response_metadata.get("delivery_finalization") or duplicate_delivery):
+            # Some providers return another tool call even when tools=[] was
+            # requested. Never execute it or keep retrying an already delivered file.
+            used = any(isinstance(m, SystemMessage) and m.name == "delivery_finalization_retry" for m in cls._current_turn(state))
+            if used:
+                failed = last.model_copy(update={"tool_calls": [], "content": "文件已核验交付，但模型未完成最终答复，请查看已有下载文件。", "response_metadata": {**last.response_metadata, "execution_status": "failed"}})
+                return {"messages": [failed], "jump_to": "end"}
+            return {"messages": [RemoveMessage(id=last.id), SystemMessage(
+                name="delivery_finalization_retry",
+                content="文件已经核验交付，无需再次调用任何工具。请直接用已有结果回答用户，并给出已交付文件的原始下载路径。",
+                additional_kwargs={"delivery_calls": last.tool_calls},
+            )], "jump_to": "model"}
         turn = cls._current_turn(state)
         if not turn:
             return None
-        requirements = requirements_from_context(intent)
         if last.tool_calls:
             errors = Counter((m.name, str(m.content)) for m in turn if isinstance(m, ToolMessage) and m.status == "error" and m.additional_kwargs.get("error_code") in {"DELIVERY_INVALID", "TOOL_ARGUMENTS_INVALID"})
             repeated = any(count >= 3 and any(call["name"] == name for call in last.tool_calls) for (name, _), count in errors.items())
@@ -238,6 +374,9 @@ class ComputationGuardMiddleware(AgentMiddleware[ThreadState]):
         if automatic := cls._delivery_message(state, last, requirements, turn):
             return {"messages": [automatic]}
         missing = []
+        if requirements.allow_tools:
+            missing.extend(cls._video_review_gaps(turn))
+            missing.extend(cls._street_review_gaps(turn, last.content))
         if requirements.requires_computation and not cls._has_execution(turn):
             missing.append("尚无本轮实际计算工具结果")
         missing.extend(cls._missing_delivery(state, requirements))

@@ -16,6 +16,14 @@ reported as failure, never as a completed placeholder. See
 Corrective retries remove unverified drafts from working history. Current scene
 parameters are supplied to explanation turns; missing tool argument fields receive
 concise JSON correction feedback without executing malformed calls.
+Repetition detection compares actual tool results within the current run. Changed
+read/poll results retain their execution budget; unchanged results receive transient
+model guidance before the bounded stop. Data previews identify full-file EOF versus
+partial ranges. Valid JSON-encoded `present_files.filepaths` arrays are decoded before
+state persistence and still pass normal tool/path/compliance validation. An identical
+delivery proposed after complete validation is not executed again; the next request
+asks for the final answer without tools. A provider that ignores this gets one bounded terminal-answer retry;
+its unexpected calls are never executed and another violation fails explicitly.
 When required files exist but the model omits presentation, the runtime can
 schedule one normal delivery call for files created or changed this turn. It
 preserves refusals, tool permissions and existing CSV/compliance validation.

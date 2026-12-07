@@ -116,6 +116,44 @@ CI runs these regression tests for every pull request via [.github/workflows/bac
 
 ## Architecture
 
+`scripts/eval_intent_thinking_latency.py` at repository root is an opt-in,
+isolated recognition benchmark. With the backend Python environment, pass
+`--cases ../docs/intent-thinking-latency-eval-20261029/cases.json --output /tmp/intent-timing-new`.
+It requires the local 20261022 baseline backup and compares the legacy classifier
+with the thinking flag omitted, the same classifier with thinking explicitly off,
+and the current merged classifier with thinking off. The two legacy arms share
+all other model settings. It uses current scene definitions, so it is a present-day
+controlled reconstruction, not a replay of the historical deployment. HTTP hooks
+record only whitelisted settings, token counts and timing; never save credentials,
+provider bodies or reasoning text. All error rows remain in the summary. It calls
+the configured provider but never creates platform tasks or changes live settings.
+
+`app/graph_http.py` is the custom HTTP app loaded by `langgraph.json`. Its
+single-process admission middleware uses the installed runtime's `Runs.stats`
+to bound pending + running runs (`DEER_FLOW_MAX_INFLIGHT_RUNS`, default 10).
+The native worker queue still controls execution (`DEER_FLOW_GRAPH_JOBS`,
+default 2 in startup commands). The creation lock ends at response headers,
+after native persistence, not after SSE completion. Reads, cancellation and GET
+stream joins bypass admission; stateful/stateless create, wait, stream and batch
+submissions are checked. Do not replace this with an HTTP connection counter:
+background runs may outlive disconnects. This is a single graph-server demo
+limit, not distributed quota enforcement or a limit on internal tool/subagent
+fan-out. Cron scheduling is outside this admission path. Run
+`python ../scripts/verify_concurrency_runtime.py` using the backend environment
+for an isolated real-runtime queue/CSV-file integration check without LLM calls.
+For an opt-in live business check, run
+`python ../scripts/verify_concurrency_business.py --base-url http://localhost:3328 --output /tmp/concurrency-business-new-run`.
+Add `--expected-jobs 3` when validating three concurrent executions; the default
+continues to require two running plus one pending. `scripts/docker.sh` reads the
+two queue settings from root `.env` when they are not exported in the shell.
+Recreate the graph container after changing them; restart alone retains its old
+command and environment. Wait for existing runs to finish before recreation.
+It creates three synthetic CSV conversations through the original model/tools
+and validates final tables, downloads and pending/running states. It consumes
+model requests; keep its raw SSE/state private and publish only sanitized
+metrics and synthetic CSVs. The real three-conversation validation and follow-up
+results are documented in `docs/concurrency-implementation-20261029.md` at repo root.
+
 `routing/turn_requirements.py` defines the shared per-turn contract consumed by
 structured recognition, dialogue resume, the completion guard and CSV delivery.
 Do not inherit computation/export requirements unchanged on explanation turns.
@@ -129,6 +167,11 @@ incomplete/failed answers, and the mobile adapter gives SSE errors precedence
 over any final-answer placeholder. Code-layout grounding accepts only whitespace
 normalization, retaining all literal tokens. Exhausted recognition validation
 fails explicitly rather than executing a deterministic subset of the request.
+Structured recognition distinguishes its known computation/tool-policy
+ValidationError from JSON-schema errors when building the single repair prompt.
+Only the fixed validator reason is reflected, never Pydantic input values or
+arbitrary error context. Do not auto-enable tools or relax the two-attempt bound;
+explicit tool bans and repeated-invalid outputs must remain enforced.
 Corrective retries remove the unverified AI draft instead of leaving a progress
 placeholder in model history. Ephemeral turn guidance includes effective scene
 parameters, so explanation turns retain the latest filter scope. Mobile replay
@@ -158,9 +201,10 @@ new/changed output can still trigger that same validated presentation path.
 Explicit export cancellations apply, and failed presentation remains a missing
 delivery at completion. Merely mentioning a nonexistent or unchanged file does
 not trigger automatic presentation.
-When identical presentation succeeds twice and all current computation/delivery
-checks pass, the next model request has no tools and must produce the final
-answer. Do not use this for failed/incomplete work. A run key and message
+When the model proposes an identical presentation after a verified delivery and
+all current computation/delivery checks pass, the duplicate is not executed and
+the next model request has no tools and must produce the final answer. A legacy
+two-success history also supports finalization. Do not use this for failed/incomplete work. A run key and message
 boundary prevent old deliveries or tool results being reused when a client
 retains a user-message ID on retry/edit.
 
@@ -309,6 +353,26 @@ Middlewares execute in strict order in `packages/harness/deerflow/agents/lead_ag
 as the authoritative ten-scene registry. Packaged demo scenes are not merged into
 this deployment. Explicit template paths remain available for isolated library
 tests. Scene skill filtering also rejects stale out-of-registry scene labels.
+
+`LoopDetectionMiddleware` resets its bounded observation window in `before_agent`.
+Counts pair canonical call sets with actual ToolMessage content/status digests;
+changed read/poll results are progress, while stable A/B cycles remain bounded.
+Only display descriptions on bash/read_file/ls are excluded from operation identity.
+Skill prepare receipts exclude their generated input_envelope.request_id from
+result identity; a fresh receipt is not evidence of task progress.
+Repeated-result guidance is supplied through model request overrides, not persisted
+state, and does not cache or skip arbitrary commands. Data reads identify complete
+EOF, partial ranges and ranges starting beyond EOF without lifting preview limits.
+`ComputationGuardMiddleware` losslessly decodes only nonempty JSON arrays of string
+paths for available present_files calls before messages enter state. Normal tool,
+path, CSV and compliance checks remain mandatory. If a provider ignores tools=[]
+after verified delivery, remove that unexecuted duplicate draft and retry a terminal
+answer once; never execute its unexpected call or synthesize successful task content.
+Other operations remain available until the model actually proposes the duplicate;
+one file delivery alone does not terminate unrelated remaining work.
+Regressions: `tests/test_tool_progress_regressions.py` plus the loop, turn-contract,
+tool-error and compliance isolation suites.
+
 `skill_router.enabled: false` is
 intentional in this deployment: `SceneSkillFilterMiddleware` filters custom
 skills by the recognized scene without calling the embedding/reranker
@@ -807,3 +871,21 @@ See `docs/` directory for detailed documentation:
 - [plan_mode_usage.md](docs/plan_mode_usage.md) - Plan mode with TodoList
 
 Small-table data inspection includes every input row up to 20 rows; larger tables retain a five-row preview explicitly marked incomplete. Explanation-only turns must use observed rows rather than reconstructing records from aggregates. This adds no model or tool call.
+
+## Scene service regression checks (2026-10-28)
+
+`tests/test_scene_service_fixes.py` covers native-frame tool parameters and the computation guard: a successful city-video event plan must execute single-video-event-analysis and actually view its returned review frames. Frame sampling, detections and tracks preserve relative offsets when shooting time is unknown; `every_frame` uses a half-open time window. Additional GIS/media integration checks and source-video fixtures are retained locally; the released self-contained backend tests cover the tool contracts. Older sandbox images require their wheel-bundled PROJ/GDAL paths in sandbox.environment; new images no longer force the older system databases. Do not publish populated config.yaml or raw live traces.
+
+Video object analytics exports full CSVs inside the sandbox and returns only a bounded frame preview; do not print complete detection JSON through the shell API (large results are truncated). The event extractor uses output-side FFmpeg seeking for AVI compatibility and rejects zero-frame results. Local integration checks include the original AVI and 125-row lossless export; the original media is not published.
+
+## Local street model deployment
+
+The optional service in `../services/streetmodel` provides the existing ImAge/Qwen embed, rerank and batch APIs on localhost and the Docker bridge at port3130. It owns a separate Python/CUDA environment and model files; do not install its dependencies into backend/.venv. Configure sandbox.environment.STREETMODEL_BASE_URL as `http://172.17.0.1:3130`, then reload idle backend processes for new sandbox environments. The original index is read only during deployment checks; checkpoint and preprocessing compatibility require original image access.
+
+Street candidate images also require `/mnt/nas/streetview_meta` mounted read-only into both the sandbox configuration and the LangGraph container: `view_image` reads on the graph filesystem. The development Compose includes the graph bind; production deployments need the equivalent bind when using this NAS. Existing sandbox containers retain their original mounts, so use a new thread or recreate the specific sandbox after mount changes. The 2026-11-04 recovery evidence in `../docs/street-nas-recovery-20261104.md` covers six same-image Top-1 matches and all twelve returned candidate reads; it does not measure unknown-photo accuracy.
+
+The subsequent real-chat check in `../docs/street-chat-verification-20261104.md` passed known-image coordinates and unmatched-image handling, but found fixed placeholder geocoding scripts, unserved NAS links, incomplete positive-case candidate review, and missing evidence artifacts. A successful graph run does not establish address correctness. Raw provider traces stay under ignored `.runtime/streetmodel/chat-eval-20261104`; the public summary contains only verification results. Candidate downloads should use thread outputs rather than exposing unrestricted host paths.
+
+Geocoding feasibility is recorded in `../docs/street-geocoding-diagnosis-20261104.md`: the existing Baidu key worked for domestic public examples but returned API status240 for a Tokyo reverse query. A Japanese forward-address query returned status0 with a low-quality location outside Japan, so validate coverage and quality as well as HTTP/API status. The street scripts remain placeholders pending implementation; WGS84 street coordinates must not be mixed with default BD09 geocoding results.
+
+2026-11-25 update: the street scripts now use Photon WGS84 lookups; the preceding diagnosis describes the old implementation. `STREET_GEOCODING_BASE_URL` selects the endpoint. Shared `STREET_GEOCODING_CACHE_DIR` holds a cross-sandbox request lock/rate timestamp; address-result caching lives in each thread workspace. `es_retrieve_topk.py` exports candidate images and `retrieval.json` under thread outputs (explicit `--output-dir`, or automatic inside a sandbox); `finalize_match.py` produces `evidence.json` after visual review and retains index coordinates if address lookup fails. The computation guard verifies successful candidate views, finalization, delivery and exact final download paths. Read-only NAS/local-image roots and the current outputs root restrict artifact I/O. Never broaden the artifact API to arbitrary NAS paths. Run the skill's new `tests/test_street_workflow.py` and `tests/test_street_review_guard.py` alongside existing scene/flow/turn regressions. Raw live traces remain under ignored `.runtime/streetmodel/fixes-20261125-eval`.

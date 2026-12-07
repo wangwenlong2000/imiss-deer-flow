@@ -30,6 +30,10 @@ Qwen3.6-35B-A3B进行一次结构化语义识别，同时输出任务、场景�
 均参与判断，不再通过关键词硬裁剪候选。信息不足时具体澄清，多轮对话更新本轮计算、
 工具和交付要求。意图识别关闭思考，业务按模式控制思考，子任务继承该设置。
 
+识别结果出现“需要计算但禁止工具”的字段冲突时，单次纠错会明确反馈冲突原因，区分禁止联网/安装与禁止全部工具；仍遵守用户禁令，不自动修改工具权限，重试后无效则明确失败。验证范围见[识别纠错优化记录](docs/intent-repair-improvement-20261029.md)。
+
+意图识别的思考开关与流程耗时可通过独立脚本`scripts/eval_intent_thinking_latency.py`补测，使用冻结合成问题并保存脱敏计时。脚本会调用已配置的模型服务，需旧版代码备份，不切换网站配置或执行业务工具。
+
 配置示例仅启用Qwen3.6-35B-A3B，使用环境变量QWEN_BASE_URL和QWEN_API_KEY，
 不包含真实凭证。最新24轮核心任务回归符合预期，仍有3处扩展说明偏差。
 详见[优化汇总](docs/optimization-summary-20261028.md)和
@@ -199,6 +203,23 @@ Prerequisite: complete the "Configuration" steps above first (`make config` and 
    ```
 
 5. **Access**: http://localhost:2026
+
+### 轻量多会话并发
+
+网页和手机端继续使用原有会话/任务接口。启动入口默认显式配置两个图任务并行，其他任务进入原有队列；运行中与排队任务合计默认最多10个，满载返回429及稍后重试提示。网页显示当前任务实际的排队/处理状态。
+
+`DEER_FLOW_GRAPH_JOBS`控制同时执行数（默认2），`DEER_FLOW_MAX_INFLIGHT_RUNS`控制运行加排队总数（默认10）；调大前需验证模型与沙箱资源。此功能用于单机多会话演示，未增加账号或用户权限隔离。实现、测试范围及两台电脑的演示步骤见[并发实现记录](docs/concurrency-implementation-20261029.md)。
+
+可在根目录`.env`设置上述两个参数；`make docker-start`会读取，已导出的同名环境变量优先。更改执行数或总量后，需在现有任务结束时重新创建图服务容器，普通`restart`不会更新容器的命令和环境。真实三会话验证脚本支持`--expected-jobs 3`检查三个任务同时执行，默认仍验证两个执行、第三个等待。
+
+10月29日进一步将本地执行数设为3，三个真实业务任务同时执行的复测结果见[三任务并行测试](docs/concurrency-three-jobs-test-20261029.md)。这是本地部署覆盖值，未配置时的源码默认值仍为2。
+
+已补做三会话真实模型、工具和沙箱验证：两个任务重叠执行，第三个等待后自动开始；三个同名CSV输入各自得到正确回答和下载件，同会话解释追问也通过。该结果仅覆盖本次小型道路CSV样例。
+
+文件交付阶段只展示下载卡片，分析正文统一展示后续正式答复，避免工具调用时附带的分析文字与最终答案重复。[显示修复记录](docs/duplicate-answer-display-fix-20261029.md)
+
+工具调用会结合本轮实际返回结果检查重复：读取或轮询结果发生变化时可继续，同样参数反复返回相同结果时会提示复用已有信息，并保留无进展循环的终止上限。文本数据读取明确标识完整文件、部分预览及文件末尾。文件核验交付完成后，重复展示会转入最终答复；合法的 JSON 编码路径数组仍须经过原有路径、文件和合规校验。
+236项相关回归通过；真实Qwen模型的消防巡查与合成CSV复测均完成文件下载和最终答复，相同参数调用均未重复，文件各交付一次。[本次验证摘要](docs/tool-repetition-eval-20261203/final-live.json)。这不代表已修正独立的政治规则误报；该规则本次未修改。
 
 ### Advanced
 #### Sandbox Mode
@@ -593,3 +614,19 @@ Your unwavering commitment and expertise have been the driving force behind Deer
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=bytedance/deer-flow&type=Date)](https://star-history.com/#bytedance/deer-flow&Date)
+
+### 场景服务修复（2026-10-28）
+
+绿地评估按真实分辨率和边界有效像元计算；视频缺少拍摄时间时使用相对时间，逐帧检测需设置 `every_frame=true`。工具会导出完整计数和检测框CSV，20帧预览不代表只处理了20帧。街景技能使用 `/mnt/skills/custom/street_view_image/location-matcher` 和 `/opt/rs-venv/bin/python`，嵌入地址可用 `STREETMODEL_BASE_URL` 配置；服务故障会明确返回连接错误。发布范围与运行限制见 [版本说明](docs/release-concurrency-20261029.md)。
+
+### 本地街景嵌入服务
+
+可按原模型名称和HTTP接口部署本地图片/文本嵌入及重排序服务，支持CUDA推理、内联图片和独立启停。运行 `bash services/streetmodel/setup.sh` 安装，再运行 `python scripts/streetmodel_service.py start`。具体配置与既有向量兼容限制见 [服务说明](services/streetmodel/README.md)。
+
+2026-11-04已在本机启动并接入应用沙箱，实际模型推理与文本检索通过；NAS恢复后补齐图库只读挂载，6张原图均以原阈值检索回自身，候选原图查看成功。见 [部署记录](docs/street-embedding-deployment-20261104.md) 和 [图库恢复验证](docs/street-nas-recovery-20261104.md)。
+
+后续[完整聊天测试](docs/street-chat-verification-20261104.md)确认库内图片能返回正确坐标、未匹配图片能如实报告失败；同时发现文字地址转换仍是占位实现，原图下载链接和证据导出仍需修复。
+
+地址转换的[原因与修复评估](docs/street-geocoding-diagnosis-20261104.md)已记录：现有地图配置国内查询可用，日本坐标反查返回服务禁用，需先确认境外服务能力再替换占位脚本。
+
+2026-11-25已替换为真实Photon地址查询，支持WGS84和显式失败；候选图片导出至会话outputs，审阅后生成`evidence.json`并交付。街景执行检查要求查看候选、交付证据并使用真实文件名，前端将会话文件链接转换为下载接口。本地图 `datasets/street/streetview_meta`可作为NAS缺图时的来源。Photon公共服务适合低频查询，可通过`STREET_GEOCODING_BASE_URL`切换服务；返回地址表示附近地图对象。修复与验证见[街景流程修复记录](docs/street-workflow-fixes-20261125.md)。

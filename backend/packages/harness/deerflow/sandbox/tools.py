@@ -639,10 +639,20 @@ def read_file_tool(
         if not content:
             return "(empty)"
         if start_line is not None and end_line is not None:
-            content = "\n".join(content.splitlines()[start_line - 1 : end_line])
+            lines = content.splitlines()
+            content = "\n".join(lines[start_line - 1 : end_line])
             if data_file_kind == "text":
+                last_line = min(end_line, len(lines))
+                if start_line > len(lines):
+                    return f"(no lines at or after line {start_line}; EOF; {len(lines)} total lines in data file {requested_path}; earlier lines are not included)"
+                if start_line == 1 and end_line >= len(lines):
+                    scope = f"complete file; all {len(lines)} lines returned; EOF; no additional lines to read"
+                elif end_line >= len(lines):
+                    scope = f"EOF reached; {len(lines)} total lines; earlier lines are not included"
+                else:
+                    scope = f"partial preview; {len(lines)} total lines; next range starts at line {last_line + 1}"
                 return (
-                    f"(previewing lines {start_line}-{end_line} from data file {requested_path})\n"
+                    f"(lines {start_line}-{last_line} from data file {requested_path}; {scope})\n"
                     f"{content}"
                 ).strip()
         return content
