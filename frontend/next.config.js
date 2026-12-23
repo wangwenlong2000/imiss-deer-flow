@@ -57,6 +57,10 @@ const config = {
         source: "/api/data-center/:path*",
         destination: `${backendBaseURL}/api/data-center/:path*`,
       },
+      {
+        source: "/api/compliance/:path*",
+        destination: `${backendBaseURL}/api/compliance/:path*`,
+      },
     ];
   },
 };

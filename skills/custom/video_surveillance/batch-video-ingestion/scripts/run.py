@@ -246,6 +246,40 @@ class EsClient:
     def index_doc(self, index: str, doc_id: str, doc: dict[str, Any]) -> None:
         self.request("PUT", f"{index}/_doc/{doc_id}", doc, ok={200, 201})
 
+    def bulk_index_docs(self, index: str, items: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+        """Bulk-index documents via ES _bulk NDJSON API. Returns list of per-item errors (empty if all succeeded)."""
+        if not items:
+            return []
+        lines: list[str] = []
+        for doc_id, doc in items:
+            lines.append(json.dumps({"index": {"_index": index, "_id": doc_id}}, ensure_ascii=False))
+            lines.append(json.dumps(doc, ensure_ascii=False))
+        payload_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.url}/_bulk",
+            data=payload_bytes,
+            method="POST",
+            headers={"Content-Type": "application/x-ndjson"},
+        )
+        if self.username and self.password:
+            token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+            req.add_header("Authorization", f"Basic {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        except urllib.error.HTTPError as exc:
+            text = exc.read().decode("utf-8", errors="replace")
+            raise EsError("ES_BULK_FAILED", f"Elasticsearch bulk request failed: HTTP {exc.code}", exc.code >= 500, {"response": text[-2000:]})
+        except urllib.error.URLError as exc:
+            raise EsError("ES_CONNECTION_FAILED", f"Could not connect to Elasticsearch at {self.url}: {exc.reason}", True, {"url": self.url})
+        errors: list[dict[str, Any]] = []
+        if body.get("errors"):
+            for entry in body.get("items", []):
+                info = entry.get("index", {})
+                if info.get("error"):
+                    errors.append({"video_id": info.get("_id"), "error_code": "ES_BULK_ITEM_FAILED", "message": str(info["error"])})
+        return errors
+
     def refresh(self, index: str) -> None:
         self.request("POST", f"{index}/_refresh", None, ok={200})
 
@@ -429,20 +463,35 @@ def resolve_analysis_mode(record: dict[str, Any], default_mode: str) -> str:
     return aliases.get(mode, mode)
 
 
-def ingest_one(record: dict[str, Any], index: str, config: dict[str, Any], config_path: str | None, es: EsClient, default_analysis_mode: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def ingest_one(
+    record: dict[str, Any],
+    index: str,
+    config: dict[str, Any],
+    config_path: str | None,
+    es: EsClient,
+    default_analysis_mode: str,
+    *,
+    full_video: bool = False,
+    max_frames_per_video: int = 60,
+    defer_es_write: bool = False,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, tuple[str, dict[str, Any]] | None]:
     file_path = record.get("file_path") or record.get("video_path") or record.get("path") or record.get("virtual_path")
     if not file_path:
-        return None, {"record": record, "error_code": "MISSING_VIDEO_PATH", "message": "file_path/video_path/path/virtual_path is required"}
+        return None, {"record": record, "error_code": "MISSING_VIDEO_PATH", "message": "file_path/video_path/path/virtual_path is required"}, None
     camera_id = str(record.get("camera_id") or input_value(config, "default_camera_id", default="CAM_DEERFLOW_001"))
-    capture_seconds = record.get("capture_seconds") or config.get("default_capture_seconds") or 10
+    explicit_capture = record.get("capture_seconds")
+    use_full = bool(full_video or record.get("full_video"))
+    capture_seconds = explicit_capture if explicit_capture is not None else (None if use_full else (config.get("default_capture_seconds") or 10))
     metadata = enriched_metadata(record, str(file_path))
     started_at = record.get("started_at") or metadata.get("shooting_started_at")
-    normalize_args = ["--video", str(file_path), "--camera-id", camera_id, "--source-type", str(record.get("source_type") or "local_file"), "--capture-seconds", str(int(float(capture_seconds)))]
+    normalize_args = ["--video", str(file_path), "--camera-id", camera_id, "--source-type", str(record.get("source_type") or "local_file")]
+    if capture_seconds is not None:
+        normalize_args.extend(["--capture-seconds", str(int(float(capture_seconds)))])
     if started_at:
         normalize_args.extend(["--started-at", str(started_at)])
     normalize = run_skill("video-stream-ingestion", normalize_args)
     if normalize.get("status") != "success":
-        return None, {"record": record, "error_code": normalize.get("error_code") or "NORMALIZE_FAILED", "message": normalize.get("message") or "video normalization failed", "detail": normalize}
+        return None, {"record": record, "error_code": normalize.get("error_code") or "NORMALIZE_FAILED", "message": normalize.get("message") or "video normalization failed", "detail": normalize}, None
     video_data = normalize.get("data", {})
     raw_uri = video_data.get("raw_segment_uri") or file_path
     analysis_mode = resolve_analysis_mode(record, default_analysis_mode)
@@ -453,7 +502,11 @@ def ingest_one(record: dict[str, Any], index: str, config: dict[str, Any], confi
     tracks_result = {"status": "skipped"}
     tracks: list[dict[str, Any]] = []
     if analysis_mode == "object_detection":
-        frames_args = ["--video", str(raw_uri), "--camera-id", camera_id, "--capture-seconds", str(int(float(capture_seconds))), "--interval-seconds", str(record.get("interval_seconds") or 1), "--output-dir", str(run_dir), "--output", str(run_dir / "frames.json")]
+        effective_capture = float(capture_seconds) if capture_seconds is not None else float(video_data.get("video_duration_seconds") or video_data.get("duration_seconds") or 10)
+        base_interval = float(record.get("interval_seconds") or 1.0)
+        if use_full and max_frames_per_video > 0:
+            base_interval = max(base_interval, effective_capture / max_frames_per_video)
+        frames_args = ["--video", str(raw_uri), "--camera-id", camera_id, "--capture-seconds", str(round(effective_capture, 3)), "--interval-seconds", str(round(base_interval, 3)), "--output-dir", str(run_dir), "--output", str(run_dir / "frames.json")]
         frames_result = run_skill("frame-sampling", with_config(frames_args, config_path))
         frames = frames_result.get("data", {}).get("frames", []) if frames_result.get("status") == "success" else []
     if analysis_mode == "object_detection" and frames:
@@ -504,8 +557,9 @@ def ingest_one(record: dict[str, Any], index: str, config: dict[str, Any], confi
     if isinstance(record.get("vector"), list):
         doc["vector"] = record["vector"]
     doc["content_text"] = build_content_text(record, doc)
-    es.index_doc(index, video_id, doc)
-    return {
+    if not defer_es_write:
+        es.index_doc(index, video_id, doc)
+    summary_doc = {
         "video_id": video_id,
         "camera_id": camera_id,
         "filename": doc["filename"],
@@ -515,7 +569,8 @@ def ingest_one(record: dict[str, Any], index: str, config: dict[str, Any], confi
         "content_detection_enabled": doc["content_detection_enabled"],
         "embedding_status": doc["embedding_status"],
         "embedding_vector_field": doc["embedding_vector_field"],
-    }, None
+    }
+    return summary_doc, None, (video_id, doc)
 
 
 def main() -> int:
@@ -529,6 +584,8 @@ def main() -> int:
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--analysis-mode", choices=["metadata_only", "object_detection"], default="metadata_only", help="metadata_only is fast and does not inspect frames; object_detection samples frames and runs YOLO/tracking, which is slower.")
     parser.add_argument("--skip-content-detection", action="store_true", help="Alias for --analysis-mode metadata_only.")
+    parser.add_argument("--full-video", action="store_true", help="Analyze across full video duration with adaptive interval instead of default 10s cap.")
+    parser.add_argument("--max-frames-per-video", type=int, default=60, help="Frame budget per video when --full-video is enabled (default 60).")
     args = parser.parse_args()
     input_data = load_structured(args.input) if args.input else {}
     input_data = input_data if isinstance(input_data, dict) else {}
@@ -550,17 +607,36 @@ def main() -> int:
         return emit(failed(exc.code, exc.message, exc.retryable, exc.detail), args.output)
     documents = []
     failures = []
+    pending_bulk: list[tuple[str, dict[str, Any]]] = []
+    use_bulk = len(records) > 1
     for record in records:
         try:
-            doc, failure = ingest_one(record, index, config, args.config, es, str(analysis_mode))
+            doc, failure, es_item = ingest_one(
+                record, index, config, args.config, es, str(analysis_mode),
+                full_video=args.full_video,
+                max_frames_per_video=max(1, args.max_frames_per_video),
+                defer_es_write=use_bulk,
+            )
             if doc:
                 documents.append(doc)
+            if es_item and use_bulk:
+                pending_bulk.append(es_item)
             if failure:
                 failures.append(failure)
         except EsError as exc:
             failures.append({"record": record, "error_code": exc.code, "message": exc.message, "detail": exc.detail})
         except Exception as exc:
             failures.append({"record": record, "error_code": "INGEST_FAILED", "message": str(exc)})
+    if pending_bulk:
+        try:
+            bulk_errors = es.bulk_index_docs(index, pending_bulk)
+            if bulk_errors:
+                failed_ids = {e.get("video_id") for e in bulk_errors}
+                documents = [d for d in documents if d.get("video_id") not in failed_ids]
+                failures.extend(bulk_errors)
+        except EsError as exc:
+            failures.append({"error_code": exc.code, "message": exc.message, "detail": exc.detail})
+            documents = []
     try:
         if args.refresh:
             es.refresh(index)

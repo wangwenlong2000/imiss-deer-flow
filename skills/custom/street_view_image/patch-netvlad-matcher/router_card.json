@@ -1,0 +1,123 @@
+{
+  "schema_version": "1.0.0",
+  "identity": {
+    "id": "patch-netvlad-matcher",
+    "name": "patch-netvlad-matcher",
+    "description": "基于 Patch-NetVLAD 多尺度局部特征与 RANSAC 几何校验的街景图像几何定位、候选精重排与两图匹配核验技能。效率优先分工下，专用于两张街景图比对、独立本地参考图库维护与检索，以及 ES street 歧义候选的 Top-3 二阶段几何精排与匹配连线可视化。"
+  },
+  "scope": {
+    "scenes": [
+      "street_view_image"
+    ],
+    "is_public": false,
+    "task_types": [
+      "patch_netvlad_localization",
+      "street_view_geometric_reranking",
+      "street_view_pair_verification",
+      "local_street_gallery_management"
+    ],
+    "input_types": [
+      "image",
+      "jpg",
+      "jpeg",
+      "png",
+      "webp"
+    ],
+    "output_types": [
+      "localization_report",
+      "match_visualization_png",
+      "ransac_inliers"
+    ]
+  },
+  "routing": {
+    "routing_text": "patch-netvlad-matcher：基于 Patch-NetVLAD 多尺度局部特征与 RANSAC 几何一致性校验的街景图像几何核验、两图比对、独立本地参考图库定位与管理，以及 ES street 歧义候选 Top-3 二阶段几何精重排技能，输出 RANSAC 内点数与特征匹配连线可视化图。",
+    "positive_triggers": [
+      "使用 Patch-NetVLAD 定位这张街景照片并输出匹配连线图",
+      "对比这两张街景图像是不是同一个地方，给出 RANSAC 几何匹配内点数和连线图",
+      "用本地街景参考图库定位这张照片，或者把这张街景图添加到本地参考图库",
+      "从 ES street 街景库召回候选后再用 Patch-NetVLAD 做几何精重排",
+      "查看或删除 Patch-NetVLAD 本地参考图库里的街景样本"
+    ],
+    "negative_triggers": [
+      "仅根据文字描述、门牌地址或商铺招牌检索地点",
+      "常规单张街景图在 ES street 大库中的默认快速检索（无歧义且未要求几何连线图）",
+      "只需要正反地理编码、通用图像生成或城市治理违规识别"
+    ],
+    "keywords": [
+      "Patch-NetVLAD",
+      "patch-netvlad",
+      "RANSAC",
+      "几何匹配",
+      "特征匹配连线",
+      "匹配连线图",
+      "内点数",
+      "本地参考图库",
+      "两图比对",
+      "几何精重排",
+      "视觉地点识别",
+      "VPR"
+    ],
+    "anti_keywords": [
+      "图像生成",
+      "遥感面积",
+      "视频时间线",
+      "文字转坐标",
+      "纯文本地址查询"
+    ]
+  },
+  "body": {
+    "source": "SKILL.md",
+    "content": "# patch-netvlad-matcher\n\n基于 CVPR 2021 **Patch-NetVLAD** 的街景视觉几何定位与核验 Skill，调用独立部署的本地 Patch-NetVLAD HTTP 服务（默认 `PATCH_NETVLAD_BASE_URL`，常用 `http://172.17.0.1:3131` 或 `http://127.0.0.1:3131`）。\n\n## 与 `location-matcher` 的效率优先分工\n\n- **优先使用本 Skill**：\n  1. 用户上传 **2 张街景图**，要求判断是否为同一地点、量化几何一致性（RANSAC 内点数）或生成特征匹配连线图；\n  2. 用户要求在**独立本地参考图库**中定位，或查看/添加/删除本地参考街景图；\n  3. 用户明确要求使用 **Patch-NetVLAD / RANSAC 几何校验 / 特征匹配连线可视化**；\n  4. `location-matcher` 从 ES `street` 召回的候选分数接近、肉眼难以区分时，作为**二阶段几何精排（默认 `--top-k 3`）**介入裁决。\n- **优先交由 `location-matcher` 快通道**：\n  - 纯文字描述、招牌、地址或经纬度查询；\n  - 常规单张街景图在 7.7 万张 ES `street` 大库中的快速定位（无歧义、未要求连线图时）。\n\n## 支持的数据源与能力\n\n1. **独立本地参考图库定位（`--source local`，默认 `--top-k 3`）**\n   - 直接在 Patch-NetVLAD 服务维护的独立本地参考图库上执行「全局 NetVLAD Faiss 粗召回 → 多尺度 Patch-NetVLAD 局部特征精重排 → RANSAC 几何校验」。\n   - 支持通过 `patch_gallery.py` 实时查看、增量入库（附带地点名称与可选经纬度）及删除参考街景图。\n2. **Elasticsearch `street` 街景图库二阶段精排（`--source es`，默认 `--top-k 3`）**\n   - 复用系统现有 ES `street` 索引（支持图像 `ImAge4VPR` 向量召回、可选文本描述 `Qwen3-VL-Embedding-2B` 召回、地理围栏过滤，或直接传入 `--es-ids` 对 `location-matcher` 已召回的候选 ID 精排）加载候选原图。\n   - 调用 Patch-NetVLAD 服务 `/rerank`（内置 SHA-256 LRU 特征缓存 + OpenCV 快速连线绘图）完成多尺度 Patch 几何精重排与 RANSAC 内点统计。\n3. **双源联合检索（`--source both`）**\n   - 同时检索 ES `street` 街景图库与独立本地参考图库，对比两套来源的 `patch_netvlad_score` 与 `ransac_inliers`（单侧暂不可用时自动保留诊断信息并输出另一侧结果）。\n4. **两张街景图几何一致性核验（`patch_match_pair.py`）**\n   - 直接比对两张街景照片，返回全局 L2 距离、多尺度 Patch-NetVLAD 融合分数、RANSAC 几何内点数及匹配连线可视化图。\n\n## 标准交付流程\n\n所有结果与图像必须输出到当前会话目录 `/mnt/user-data/outputs/patch-netvlad` 下：\n\n1. **运行对应脚本**：\n   - 本地参考图库定位：\n     ```bash\n     /opt/rs-venv/bin/python /mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_localize.py \\\n       --query \"/path/to/query.jpg\" \\\n       --source local \\\n       --top-k 3 \\\n       --output-dir /mnt/user-data/outputs/patch-netvlad\n     ```\n   - 对 ES `street` 候选做二阶段几何精排（可直接 `--es-ids id1,id2,id3` 复用 `location-matcher` 候选，或自动召回 Top-3）：\n     ```bash\n     /opt/rs-venv/bin/python /mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_localize.py \\\n       --query \"/path/to/query.jpg\" \\\n       --source es \\\n       --top-k 3 \\\n       --output-dir /mnt/user-data/outputs/patch-netvlad\n     ```\n   - 两图直接几何核验：\n     ```bash\n     /opt/rs-venv/bin/python /mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_match_pair.py \\\n       --query \"/path/to/img_a.jpg\" \\\n       --reference \"/path/to/img_b.jpg\" \\\n       --output-dir /mnt/user-data/outputs/patch-netvlad\n     ```\n   - 本地参考图库管理（查看 / 入库 / 删除）：\n     ```bash\n     /opt/rs-venv/bin/python /mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_gallery.py list\n     /opt/rs-venv/bin/python /mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_gallery.py add \\\n       --image \"/path/to/ref.jpg\" --place-name \"东京站丸之内南口\" --latitude 35.6812 --longitude 139.7671\n     /opt/rs-venv/bin/python /mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_gallery.py remove --id \"ref_xxx\"\n     ```\n2. **视觉核验**：对脚本返回的 `visualization_path`（以及 ES 模式下导出的最佳匹配候选图）调用 `view_image` 进行实际查看，结合 `patch_netvlad_score`、`ransac_inliers` 与画面细节给出可信度判断。\n3. **文件交付**：对脚本返回的 `files` 列表调用 `present_files`，并在最终中文回答中逐字给出其 `/mnt/user-data/outputs/...` 链接，例如 `[查看 Patch 匹配连线图](/mnt/user-data/outputs/...)` 与 `[下载定位报告 JSON](/mnt/user-data/outputs/...)`。\n\n## 服务连接与失败处理\n\n- Patch-NetVLAD 服务地址优先级：`--service-url` → `PATCH_NETVLAD_BASE_URL` → `http://172.17.0.1:3131`（宿主机直接调用时可设为 `http://127.0.0.1:3131`）。\n- 当脚本返回 `PATCH_NETVLAD_CONNECTION_FAILED`、`PATCH_NETVLAD_TIMEOUT` 或 HTTP 错误时，必须明确向用户报告服务连接失败和具体 URL，不要将其误报为“未找到匹配地点”。\n- 坐标与文字地址：若命中结果包含 WGS84 经纬度，脚本会尝试调用 Photon 反地理编码补充附近文字地址；反查失败时 `address` 为 `null`，保留核验后的原始经纬度并明确说明文字地址暂不可用。\n- 工具调用规范：执行沙箱脚本时，`description` 字段一律使用**中文**描述；不要伪造坐标或编造匹配连线结果。"
+  },
+  "execution": {
+    "required_tools": [
+      "bash",
+      "view_image"
+    ],
+    "optional_tools": [
+      "present_files",
+      "read_file",
+      "write_file"
+    ],
+    "allowed_file_patterns": [
+      "*.jpg",
+      "*.jpeg",
+      "*.png",
+      "*.webp",
+      "*.json"
+    ],
+    "can_run_standalone": true,
+    "can_compose_with": [
+      "location-matcher",
+      "data-analysis"
+    ]
+  },
+  "routing_policy": {
+    "priority": 86,
+    "conflict_group": "street_view_geometric_matching",
+    "prefer_when": [
+      "用户上传两张街景照片比对是否为同一地点并量化 RANSAC 几何内点",
+      "用户要求使用、查看、增量入库或删除独立本地街景参考图库",
+      "用户明确要求使用 Patch-NetVLAD、RANSAC 几何校验或输出特征匹配连线可视化图",
+      "ES street 粗召回候选存在歧义需要二阶段 Top-3 几何精排裁决"
+    ],
+    "defer_when": [
+      "用户仅提供文字描述、招牌文本或地址查询街景位置时优先使用 location-matcher",
+      "用户上传单张街景图做常规快速定位且未要求几何连线图时优先使用 location-matcher 快通道",
+      "用户只是做通用图像生成时优先使用 image-generation"
+    ]
+  },
+  "source": {
+    "skill_dir": "skills/custom/street_view_image/patch-netvlad-matcher",
+    "skill_md_path": "skills/custom/street_view_image/patch-netvlad-matcher/SKILL.md",
+    "skill_md_hash": "sha256:e7ac958fb3f53410c5251975f9b458d3a06077dd18ecce4a7f72dff15ecaf05d",
+    "generated_at": "2026-12-23T08:04:54Z",
+    "generator_version": "0.1.0"
+  },
+  "embedding": {
+    "model": "SkillRouter-Embedding-0.6B",
+    "text_hash": "sha256:f9b60625fc03b4fbdac59de02e17565e530a10bc87c438400d05e6dd062442f4",
+    "es_index": "citybrain-skill-router-cards",
+    "es_doc_id": "patch-netvlad-matcher"
+  }
+}

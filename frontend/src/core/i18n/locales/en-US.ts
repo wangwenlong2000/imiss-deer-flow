@@ -165,6 +165,7 @@ export const enUS: Translations = {
     demoChats: "Demo chats",
     agents: "Agents",
     dataCenter: "Data center",
+    compliance: "Compliance QA",
   },
 
   // Agents
@@ -206,6 +207,7 @@ export const enUS: Translations = {
     workspace: "Workspace",
     chats: "Chats",
     dataCenter: "Data center",
+    compliance: "Compliance QA",
   },
 
   // Workspace

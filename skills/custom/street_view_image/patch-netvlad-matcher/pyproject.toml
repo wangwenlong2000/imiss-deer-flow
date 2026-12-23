@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "patch-netvlad-matcher-skill"
+version = "0.1.0"
+description = "Patch-NetVLAD multi-scale geometric street-view localization and verification skill for DeerFlow"
+requires-python = ">=3.10"
+dependencies = [
+  "elasticsearch>=8,<9",
+  "requests",
+  "Pillow>=10",
+]
+
+[tool.setuptools]
+packages = []

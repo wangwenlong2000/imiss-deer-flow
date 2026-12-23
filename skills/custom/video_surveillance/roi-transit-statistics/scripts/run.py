@@ -163,15 +163,53 @@ def resolve_rois(args, input_data: dict[str, Any], config: dict[str, Any], camer
     return rois if isinstance(rois, list) else []
 
 
+def track_has_exact_timestamps(track: dict[str, Any]) -> bool:
+    tpts = track.get("trajectory_points")
+    if not isinstance(tpts, list) or not tpts:
+        return False
+    return all(isinstance(p, dict) and (p.get("t") is not None or p.get("timestamp")) for p in tpts)
+
+
 def track_samples(track: dict[str, Any]) -> list[tuple[float, tuple[float, float]]]:
     """Return [(elapsed_seconds, (x, y))] for a track's trajectory.
 
-    `object-tracking` emits `trajectory` as a bare [[x, y], ...] list with no
-    per-point timestamps, so elapsed time is interpolated evenly between
-    start_time and end_time. Dwell numbers are therefore an approximation whose
-    resolution is the frame-sampling interval; this is stated in the output as
-    `dwell_seconds_is_approximate`.
+    Uses exact per-point timestamps from `trajectory_points` when available
+    (emitted by upgraded `object-tracking`), falling back to uniform
+    interpolation for legacy tracks without per-point timestamps.
     """
+    tpts = track.get("trajectory_points")
+    if isinstance(tpts, list) and tpts:
+        exact_samples: list[tuple[float, tuple[float, float]]] = []
+        base_ts: datetime | None = None
+        for pt in tpts:
+            if not isinstance(pt, dict):
+                continue
+            bc = pt.get("bottom_center")
+            if isinstance(bc, list) and len(bc) >= 2:
+                coord = (float(bc[0]), float(bc[1]))
+            elif pt.get("x") is not None and pt.get("y") is not None:
+                coord = (float(pt["x"]), float(pt["y"]))
+            else:
+                continue
+            elapsed: float | None = None
+            if pt.get("t") is not None:
+                try:
+                    elapsed = float(pt["t"])
+                except (TypeError, ValueError):
+                    elapsed = None
+            if elapsed is None and pt.get("timestamp"):
+                parsed = parse_time(str(pt["timestamp"]))
+                if parsed is not None:
+                    if base_ts is None:
+                        base_ts = parsed
+                    elapsed = (parsed - base_ts).total_seconds()
+            if elapsed is not None:
+                exact_samples.append((elapsed, coord))
+        if exact_samples:
+            exact_samples.sort(key=lambda item: item[0])
+            t0 = exact_samples[0][0]
+            return [(t - t0, coord) for t, coord in exact_samples]
+
     trajectory = track.get("trajectory")
     if not isinstance(trajectory, list) or not trajectory:
         bbox = track.get("last_bbox")
@@ -341,7 +379,7 @@ def main() -> int:
         },
         # 轨迹点没有逐点时间戳，停留时长按 start_time..end_time 均匀插值得到，
         # 精度受抽帧间隔限制。下游不得把它当作精确计时结果。
-        "dwell_seconds_is_approximate": True,
+        "dwell_seconds_is_approximate": not all(track_has_exact_timestamps(t) for t in tracks if isinstance(t, dict)),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
     return emit(success(SKILL, data), args.output)

@@ -202,13 +202,107 @@ def iter_detection_objects(detections: list[dict[str, Any]]):
 SKILL = "object-tracking"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "deerflow_config.json"
 
+
+def bbox_iou(a: list[float] | None, b: list[float] | None) -> float:
+    if not a or not b or len(a) != 4 or len(b) != 4:
+        return 0.0
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return 0.0 if union <= 0.0 else inter / union
+
+
+def hungarian_min_assignment(cost_matrix: list[list[float]]) -> list[tuple[int, int]]:
+    """Pure-Python Kuhn-Munkres optimal 1-to-1 assignment for rectangular cost matrices."""
+    if not cost_matrix or not cost_matrix[0]:
+        return []
+    n_rows = len(cost_matrix)
+    n_cols = len(cost_matrix[0])
+    transposed = False
+    if n_rows > n_cols:
+        cost_matrix = [[cost_matrix[r][c] for r in range(n_rows)] for c in range(n_cols)]
+        n_rows, n_cols = n_cols, n_rows
+        transposed = True
+
+    u = [0.0] * (n_rows + 1)
+    v = [0.0] * (n_cols + 1)
+    p = [0] * (n_cols + 1)
+    way = [0] * (n_cols + 1)
+
+    for i in range(1, n_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = [float("inf")] * (n_cols + 1)
+        used = [False] * (n_cols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = float("inf")
+            j1 = 0
+            row = cost_matrix[i0 - 1]
+            for j in range(1, n_cols + 1):
+                if not used[j]:
+                    cur = row[j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    pairs: list[tuple[int, int]] = []
+    for j in range(1, n_cols + 1):
+        if p[j] != 0:
+            r, c = p[j] - 1, j - 1
+            pairs.append((c, r) if transposed else (r, c))
+    return pairs
+
+
+def _frame_time_value(det: dict[str, Any], frame_idx: int) -> float | None:
+    el = det.get("source_elapsed_seconds")
+    if el is not None:
+        try:
+            return float(el)
+        except (TypeError, ValueError):
+            pass
+    ts = det.get("timestamp")
+    if ts:
+        try:
+            return parse_time(str(ts)).timestamp()
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def main() -> int:
-    p = argparse.ArgumentParser(description="Associate detections into tracks.")
+    p = argparse.ArgumentParser(description="Associate detections into tracks with 1-to-1 optimal assignment.")
     p.add_argument("--input", help="Optional JSON payload; CLI flags override matching fields.")
     p.add_argument("--detections-json")
     p.add_argument("--camera-id")
     p.add_argument("--association-distance-pixels", type=float)
     p.add_argument("--stationary-distance-pixels", type=float)
+    p.add_argument("--max-missed-frames", type=int, help="Frames without match before closing a track (default 5).")
+    p.add_argument("--max-gap-seconds", type=float, help="Max elapsed seconds gap before closing a track (default 5.0).")
     p.add_argument("--config")
     p.add_argument("--output")
     args = p.parse_args()
@@ -217,57 +311,173 @@ def main() -> int:
     config = load_config(config_path)
     camera_id = args.camera_id or input_value(input_data, "camera_id")
     tracking = config.get("tracking", {})
-    max_dist = args.association_distance_pixels or input_value(input_data, "association_distance_pixels") or tracking.get("association_distance_pixels", 80)
-    stationary = args.stationary_distance_pixels or input_value(input_data, "stationary_distance_pixels") or tracking.get("stationary_distance_pixels", 20)
+    max_dist = float(args.association_distance_pixels or input_value(input_data, "association_distance_pixels") or tracking.get("association_distance_pixels", 120))
+    stationary = float(args.stationary_distance_pixels or input_value(input_data, "stationary_distance_pixels") or tracking.get("stationary_distance_pixels", 25))
+    max_missed_frames = int(args.max_missed_frames if args.max_missed_frames is not None else input_value(input_data, "max_missed_frames", default=tracking.get("max_missed_frames", 5)))
+    max_gap_seconds = float(args.max_gap_seconds if args.max_gap_seconds is not None else input_value(input_data, "max_gap_seconds", default=tracking.get("max_gap_seconds", 5.0)))
+
     detections_source = load_list(args.detections_json, "detections") if args.detections_json else input_list(input_data, "detections")
     precomputed_tracks = input_list(input_data, "tracks")
     if precomputed_tracks and not detections_source:
         return emit(success(SKILL, {"tracks": precomputed_tracks}), args.output)
-    detections = sorted(detections_source, key=lambda d: (0, float(d["source_elapsed_seconds"])) if d.get("source_elapsed_seconds") is not None else (1, d.get("timestamp") or ""))
-    active = []
-    for det in detections:
-        for obj in det.get("objects", []):
-            center = bbox_center(obj["bbox"])
-            candidates = [t for t in active if t["label"] == obj.get("label") and distance(t["trajectory"][-1], center) <= max_dist]
-            if candidates:
-                track = min(candidates, key=lambda t: distance(t["trajectory"][-1], center))
+
+    detections = sorted(
+        detections_source,
+        key=lambda d: (0, float(d["source_elapsed_seconds"])) if d.get("source_elapsed_seconds") is not None else (1, d.get("timestamp") or ""),
+    )
+
+    active: list[dict[str, Any]] = []
+    closed: list[dict[str, Any]] = []
+    next_track_num = 1
+    BIG = 1e9
+
+    for frame_idx, det in enumerate(detections):
+        frame_time = _frame_time_value(det, frame_idx)
+        # Expire stale tracks so newly entering targets are not hijacked
+        still_active: list[dict[str, Any]] = []
+        for trk in active:
+            frame_gap = frame_idx - trk["last_frame_idx"]
+            time_gap = (frame_time - trk["last_time_val"]) if (frame_time is not None and trk["last_time_val"] is not None) else 0.0
+            if frame_gap > max_missed_frames or (max_gap_seconds > 0 and time_gap > max_gap_seconds):
+                closed.append(trk)
             else:
-                track = {"track_id": f"track_{len(active)+1:04d}", "camera_id": camera_id, "label": obj.get("label"), "start_time": det.get("timestamp"), "start_elapsed_seconds": det.get("source_elapsed_seconds"), "trajectory": [], "confidences": [], "evidence_frame_ids": []}
-                active.append(track)
-            track["end_time"] = det.get("timestamp")
-            track["end_elapsed_seconds"] = det.get("source_elapsed_seconds")
-            track["last_bbox"] = obj.get("bbox")
-            track["trajectory"].append(center)
-            track["confidences"].append(float(obj.get("confidence", 0)))
-            if det.get("frame_id"):
-                track["evidence_frame_ids"].append(det["frame_id"])
+                still_active.append(trk)
+        active = still_active
+
+        objects = [o for o in (det.get("objects") or []) if isinstance(o, dict) and isinstance(o.get("bbox"), list) and len(o["bbox"]) == 4]
+        by_label: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for obj in objects:
+            by_label[str(obj.get("label") or "unknown")].append(obj)
+
+        for label, objs in by_label.items():
+            label_tracks = [t for t in active if t["label"] == label]
+            matched_obj_indices: set[int] = set()
+
+            if label_tracks and objs:
+                cost_matrix: list[list[float]] = []
+                for trk in label_tracks:
+                    last_center = trk["trajectory"][-1]
+                    last_bbox = trk.get("last_bbox")
+                    row: list[float] = []
+                    for obj in objs:
+                        center = bbox_center(obj["bbox"])
+                        dist = distance(last_center, center)
+                        iou = bbox_iou(last_bbox, obj["bbox"])
+                        # Allow match if within max_dist OR meaningful IoU overlap
+                        if dist <= max_dist or iou >= 0.15:
+                            # Lower cost is better; combine normalized distance and (1 - IoU)
+                            norm_dist = dist / max(max_dist, 1.0)
+                            row.append(0.6 * norm_dist + 0.4 * (1.0 - iou))
+                        else:
+                            row.append(BIG)
+                    cost_matrix.append(row)
+
+                for t_idx, o_idx in hungarian_min_assignment(cost_matrix):
+                    if cost_matrix[t_idx][o_idx] >= BIG * 0.5:
+                        continue
+                    trk = label_tracks[t_idx]
+                    obj = objs[o_idx]
+                    matched_obj_indices.add(o_idx)
+                    center = bbox_center(obj["bbox"])
+                    bc = bbox_bottom_center(obj["bbox"])
+                    trk["end_time"] = det.get("timestamp")
+                    trk["end_elapsed_seconds"] = det.get("source_elapsed_seconds")
+                    trk["last_bbox"] = obj["bbox"]
+                    trk["last_frame_idx"] = frame_idx
+                    trk["last_time_val"] = frame_time
+                    trk["trajectory"].append(center)
+                    trk["trajectory_points"].append({
+                        "t": det.get("source_elapsed_seconds"),
+                        "timestamp": det.get("timestamp"),
+                        "x": round(center[0], 2),
+                        "y": round(center[1], 2),
+                        "bottom_center": [round(bc[0], 2), round(bc[1], 2)],
+                        "bbox": [round(float(v), 2) for v in obj["bbox"]],
+                        "frame_id": det.get("frame_id"),
+                    })
+                    trk["confidences"].append(float(obj.get("confidence", 0)))
+                    if det.get("frame_id"):
+                        trk["evidence_frame_ids"].append(det["frame_id"])
+
+            # Spawn new tracks for unmatched detections in this frame
+            for o_idx, obj in enumerate(objs):
+                if o_idx in matched_obj_indices:
+                    continue
+                center = bbox_center(obj["bbox"])
+                bc = bbox_bottom_center(obj["bbox"])
+                trk = {
+                    "track_id": f"track_{next_track_num:04d}",
+                    "camera_id": camera_id,
+                    "label": label,
+                    "start_time": det.get("timestamp"),
+                    "end_time": det.get("timestamp"),
+                    "start_elapsed_seconds": det.get("source_elapsed_seconds"),
+                    "end_elapsed_seconds": det.get("source_elapsed_seconds"),
+                    "last_bbox": obj["bbox"],
+                    "last_frame_idx": frame_idx,
+                    "last_time_val": frame_time,
+                    "trajectory": [center],
+                    "trajectory_points": [{
+                        "t": det.get("source_elapsed_seconds"),
+                        "timestamp": det.get("timestamp"),
+                        "x": round(center[0], 2),
+                        "y": round(center[1], 2),
+                        "bottom_center": [round(bc[0], 2), round(bc[1], 2)],
+                        "bbox": [round(float(v), 2) for v in obj["bbox"]],
+                        "frame_id": det.get("frame_id"),
+                    }],
+                    "confidences": [float(obj.get("confidence", 0))],
+                    "evidence_frame_ids": [det["frame_id"]] if det.get("frame_id") else [],
+                }
+                next_track_num += 1
+                active.append(trk)
+
+    all_tracks = closed + active
+    all_tracks.sort(key=lambda t: t["track_id"])
+
     tracks = []
-    for t in active:
+    for t in all_tracks:
         if t.get("start_elapsed_seconds") is not None and t.get("end_elapsed_seconds") is not None:
-            duration = max(0, float(t["end_elapsed_seconds"]) - float(t["start_elapsed_seconds"]))
+            duration = max(0.0, float(t["end_elapsed_seconds"]) - float(t["start_elapsed_seconds"]))
         elif t.get("start_time") and t.get("end_time"):
-            duration = max(0, (parse_time(t["end_time"]) - parse_time(t["start_time"])).total_seconds())
+            duration = max(0.0, (parse_time(t["end_time"]) - parse_time(t["start_time"])).total_seconds())
         else:
             duration = None
-        disp = distance(t["trajectory"][0], t["trajectory"][-1]) if len(t["trajectory"]) > 1 else 0
-        tracks.append({"track_id": t["track_id"], "camera_id": t["camera_id"], "label": t["label"], "start_time": t.get("start_time"), "end_time": t.get("end_time"), "start_elapsed_seconds": t.get("start_elapsed_seconds"), "end_elapsed_seconds": t.get("end_elapsed_seconds"), "time_reference": "absolute" if t.get("start_time") else "relative", "duration_seconds": duration, "last_bbox": t.get("last_bbox"), "trajectory": [[round(x,2), round(y,2)] for x,y in t["trajectory"]], "movement_state": "stationary" if disp <= stationary else "moving", "confidence": round(sum(t["confidences"])/max(len(t["confidences"]),1),4), "evidence_frame_ids": t["evidence_frame_ids"]})
-    return emit(success(SKILL, {"tracks": tracks}), args.output)
+        pts = t["trajectory"]
+        if len(pts) > 1:
+            xs = [pt[0] for pt in pts]
+            ys = [pt[1] for pt in pts]
+            bbox_span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+            path_len = sum(distance(pts[i - 1], pts[i]) for i in range(1, len(pts)))
+            effective_disp = max(distance(pts[0], pts[-1]), bbox_span)
+        else:
+            bbox_span = 0.0
+            path_len = 0.0
+            effective_disp = 0.0
+        tracks.append({
+            "track_id": t["track_id"],
+            "camera_id": t["camera_id"],
+            "label": t["label"],
+            "start_time": t.get("start_time"),
+            "end_time": t.get("end_time"),
+            "start_elapsed_seconds": t.get("start_elapsed_seconds"),
+            "end_elapsed_seconds": t.get("end_elapsed_seconds"),
+            "time_reference": "absolute" if t.get("start_time") else "relative",
+            "duration_seconds": round(duration, 3) if duration is not None else None,
+            "last_bbox": t.get("last_bbox"),
+            "trajectory": [[round(x, 2), round(y, 2)] for x, y in pts],
+            "trajectory_points": t["trajectory_points"],
+            "path_length_pixels": round(path_len, 2),
+            "displacement_pixels": round(effective_disp, 2),
+            "movement_state": "stationary" if effective_disp <= stationary else "moving",
+            "confidence": round(sum(t["confidences"]) / max(len(t["confidences"]), 1), 4),
+            "evidence_frame_ids": t["evidence_frame_ids"],
+        })
+    return emit(success(SKILL, {"tracks": tracks, "association_algorithm": "hungarian_iou_distance"}), args.output)
+
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except SkillInputError as exc:
-        raise SystemExit(
-            emit(
-                {
-                    "skill": SKILL,
-                    "version": VERSION,
-                    "status": "failed",
-                    "error_code": exc.code,
-                    "message": exc.message,
-                    "retryable": False,
-                    "detail": {},
-                },
-                argv_output(),
-            )
-        )
+        raise SystemExit(emit(failed(SKILL, exc.code, exc.message), argv_output()))

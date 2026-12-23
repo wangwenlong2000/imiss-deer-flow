@@ -34,6 +34,7 @@ from typing import Any
 
 from deerflow.compliance.audit import Auditor, NullAuditor
 from deerflow.compliance.contract import UNKNOWN_SCENE_KEY, DetectContext, DetectionHit, DetectionUnit, Gate
+from deerflow.compliance.conflict_resolver import ConflictResolver
 from deerflow.compliance.intent import IntentGuard
 from deerflow.compliance.policy import PolicyMatrix, get_policy_matrix
 from deerflow.compliance.registry import DetectorRegistry, build_registry
@@ -55,6 +56,8 @@ class ComplianceEngine:
         auditor: Auditor | None = None,
         scene_resolver: SceneResolver | None = None,
         intent_guard: IntentGuard | None = None,
+        conflict_resolver: ConflictResolver | None = None,
+        enable_conflict_resolution: bool = True,
         fallback_scene_key: str = "_unknown",
     ) -> None:
         self._registry = registry
@@ -63,6 +66,8 @@ class ComplianceEngine:
         self._auditor = auditor or NullAuditor()
         self._scene_resolver = scene_resolver if scene_resolver is not None else NullSceneResolver()
         self._intent_guard = intent_guard or IntentGuard()
+        self._conflict_resolver = conflict_resolver or ConflictResolver()
+        self._enable_conflict_resolution = enable_conflict_resolution
         self._fallback_scene_key = fallback_scene_key
 
     # ── public API ──────────────────────────────────────────────────────────
@@ -175,6 +180,18 @@ class ComplianceEngine:
         for warning in verdict.warnings:
             diagnostics.warn(warning)
         hits = verdict.hits
+        downgraded_hits = list(verdict.dropped)
+        if self._enable_conflict_resolution and len(hits) > 1:
+            unit_data_types = tuple(u.data_type for u in request.units if u.data_type)
+            resolved = self._conflict_resolver.resolve(
+                hits,
+                gate=request.gate,
+                data_types=unit_data_types,
+            )
+            hits = resolved.hits
+            downgraded_hits.extend(resolved.subsumed)
+            for warning in resolved.warnings:
+                diagnostics.warn(warning)
 
         actions, per_violation, basis, policy_warnings = self._policy.decide(hits, request.gate, scene_key)
         for warning in policy_warnings:
@@ -214,7 +231,7 @@ class ComplianceEngine:
             scene_key=scene_key,
             scenes=scenes,
             raw_hits=raw_hits,
-            downgraded_hits=verdict.dropped,
+            downgraded_hits=tuple(downgraded_hits),
             hits=tuple(hits),
             actions=actions,
             per_violation_actions=dict(per_violation),

@@ -348,6 +348,7 @@ sandbox:
 #   #   API_KEY: $MY_API_KEY        # Reads from host's MY_API_KEY env var
 #   #   DATABASE_URL: $DATABASE_URL  # Reads from host's DATABASE_URL env var
 #   #   STREETMODEL_BASE_URL: http://172.17.0.1:3130  # Local services/streetmodel deployment
+#   #   PATCH_NETVLAD_BASE_URL: http://172.17.0.1:3131  # Local services/patch_netvlad deployment
 #   #   STREET_GEOCODING_BASE_URL: https://photon.komoot.io
 #   #   # For multiple sandboxes, mount one shared rate-limit directory here.
 #   #   # Address results themselves are cached in each thread workspace.

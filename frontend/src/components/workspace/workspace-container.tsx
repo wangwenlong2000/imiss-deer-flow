@@ -132,5 +132,6 @@ function nameOfSegment(
   if (segment === "workspace") return t.breadcrumb.workspace;
   if (segment === "chats") return t.breadcrumb.chats;
   if (segment === "data-center") return t.breadcrumb.dataCenter;
+  if (segment === "compliance") return t.breadcrumb.compliance;
   return segment[0]?.toUpperCase() + segment.slice(1);
 }

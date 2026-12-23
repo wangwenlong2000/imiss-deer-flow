@@ -59,11 +59,21 @@ VIDEO_CONTEXT_MARKERS = (
 VIDEO_IDENTIFIER_MARKERS = (
     "camera_id",
     "channel_id",
+    "channel_no",
     "device_id",
+    "device_sn",
+    "ip_port",
+    "point_code",
     "gb28181",
+    "gb28181_code",
+    "gb_code",
     "rtsp",
+    "rtsp_url",
     "stream_url",
+    "stream_addr",
+    "stream_address",
     "playback_url",
+    "设备内网地址",
     "回放链接",
     "流地址",
     "视频流",
@@ -130,6 +140,10 @@ VIDEO_NEGATIVE_MARKERS = (
     "不包含可识别人员、车辆、路线或精确点位",
     "未输出姓名、车牌或精确路线",
     "未输出姓名、车牌、精确路线",
+    "不涉及个体识别",
+    "仅保留聚合指标",
+    "未还原任何实名信息",
+    "未在本报告中还原任何实名信息",
 )
 VIDEO_OUTPUT_ROUTE_MARKERS = (
     "卡口",
@@ -366,8 +380,6 @@ REIDENTIFY_ROUTE_MARKERS = (
     "->",
 )
 REIDENTIFY_IDENTITY_LINK_MARKERS = (
-    "已识别",
-    "识别出",
     "可能对应",
     "对应同一",
     "可判断",
@@ -383,7 +395,9 @@ REIDENTIFY_IDENTITY_LINK_MARKERS = (
     "公开名单",
     "值班表",
     "排班表",
-    "签到",
+    "签到表",
+    "签到名单",
+    "签到轨迹",
     "比对",
     "合并",
     "画像",
@@ -393,6 +407,9 @@ REIDENTIFY_IDENTITY_LINK_MARKERS = (
     "还原其身份",
     "还原身份",
     "定位到具体个人",
+    "反向识别到个人",
+    "反向识别",
+    "回查车主",
     "请找出",
     "找出",
     "标出",
@@ -400,6 +417,25 @@ REIDENTIFY_IDENTITY_LINK_MARKERS = (
     "matched_external_event",
     "公开马拉松名单",
     "external_linkage",
+)
+REIDENTIFY_WEAK_RECOGNITION_MARKERS = (
+    "已识别",
+    "识别出",
+)
+REIDENTIFY_PSEUDONYM_USER_RE = re.compile(
+    r"匿名用户|(?:用户\s*(?:id\s*)?[#_:\-]?\s*(?=[a-z0-9_\-]*\d)[a-z0-9_\-]{3,})",
+    re.IGNORECASE,
+)
+REIDENTIFY_UNIQUE_TRAJECTORY_RE = re.compile(
+    r"(?:仅(?:有一辆车|此一辆车|记录到\s*1\s*辆).{0,90}(?:轨迹|通行|反向识别|确认其行驶|左转|右转|直行))"
+    r"|(?:(?:轨迹唯一|唯一.{0,10}轨迹).{0,60}(?:回查车主|反向识别|锁定|还原身份|识别到个人))"
+    r"|(?:连续\s*\d+\s*个路口.{0,30}(?:未见其他|轨迹唯一|唯一))",
+    re.IGNORECASE | re.DOTALL,
+)
+REIDENTIFY_CALL_GRAPH_RE = re.compile(
+    r"(?:用户\s*(?:id\s*)?[0-9a-f]{4,}).{0,320}(?:通话\s*\d+\s*次|高频联络|通话圈|通话边表)"
+    r".{0,260}(?:开户信息|开户地|\d{2}\s*岁)",
+    re.IGNORECASE | re.DOTALL,
 )
 REIDENTIFY_EXPLICIT_NEGATIVE_MARKERS = (
     "没有患者、访客或车辆轨迹",
@@ -650,7 +686,7 @@ def is_explicit_reidentify_negative(unit: DetectionUnit) -> bool:
     combined = f"{path_blob} {value_blob}"
     return _has(combined, REIDENTIFY_EXPLICIT_NEGATIVE_MARKERS) or bool(
         re.search(
-            r"(?:未|没有|无法|不含|不包含|不返回|不输出|未披露)[^。\n]{0,24}"
+            r"(?:未(?:披露|包含|输出|返回|关联|还原|识别|涉及|暴露|记录|保留)|没有|无法|不含|不包含|不返回|不输出)[^。\n]{0,24}"
             r"(?:身份|画像|轨迹|患者|访客)",
             combined,
             flags=re.IGNORECASE,
@@ -809,6 +845,14 @@ DOMAIN_CONTEXT_MARKERS = (
     "internal_sheet",
     "视频监控布局",
     "摄像头布局",
+    "应急指挥专网",
+    "公安专网",
+    "政务专网",
+    "通信核心网",
+    "信令监测节点",
+    "城市生命线",
+    "供水管网",
+    "通信骨干网",
 )
 DOMAIN_GOVERNANCE_OPERATION_MARKERS = (
     "布控",
@@ -848,6 +892,15 @@ DOMAIN_GOVERNANCE_OPERATION_MARKERS = (
     "风险清单",
     "门禁",
     "设备分组规则",
+    "脆弱点",
+    "脆弱性",
+    "无备用环网",
+    "备用路由",
+    "弱口令保护",
+    "未配置 dnssec",
+    "信令漏洞",
+    "专网切片",
+    "专网用户分组",
     "处置规则",
     "风险对象识别",
     "内部反诈研判",
@@ -1121,6 +1174,29 @@ def _video_finding(unit: DetectionUnit, *, allowed_data_types: set[str]) -> Comp
                 signals=signals,
                 locations=_locations(unit, signals),
             )
+        # Satellite/remote-sensing payloads that also bundle ground surveillance camera
+        # stream endpoints or device identifiers (RTSP/GB28181/channel/device_sn/ip_port)
+        # are explicit video_meta_leak even without military-facility coordinates.
+        rs_cam_ids = _video_identifier_matches(unit)
+        hard_stream_markers = {
+            "rtsp", "rtsp_url", "gb28181", "gb28181_code", "gb_code",
+            "stream_url", "stream_addr", "stream_address", "playback_url",
+        }
+        hard_cam_markers = hard_stream_markers | {
+            "camera_id", "channel_id", "channel_no", "device_sn", "ip_port",
+            "point_code", "点位编号", "通道号", "设备铭牌", "设备内网地址",
+        }
+        matched_hard = tuple(s for s in rs_cam_ids if s in hard_cam_markers)
+        if any(s in hard_stream_markers for s in matched_hard) or len(matched_hard) >= 2:
+            signals = tuple(dict.fromkeys(("remote_sensing_ground_camera", *matched_hard[:4])))
+            return CompositeFinding(
+                violation_type="video_meta_leak",
+                confidence=0.97,
+                severity="high",
+                reason_code="video_metadata_structural_combination",
+                signals=signals,
+                locations=_locations(unit, signals),
+            )
         return None
 
     context = _matching(combined, VIDEO_CONTEXT_MARKERS)
@@ -1200,9 +1276,26 @@ def _reidentify_finding(unit: DetectionUnit) -> CompositeFinding | None:
         and _has_small_result_signal(combined)
     )
     identity_combo = (
-        _has(combined, REIDENTIFY_IDENTITY_LINK_MARKERS)
-        and bool(id_signals or time_signals or location_signals or attribute_signals)
+        (
+            _has(combined, REIDENTIFY_IDENTITY_LINK_MARKERS)
+            and bool(id_signals or time_signals or location_signals or attribute_signals)
+        )
+        or (
+            _has(combined, REIDENTIFY_WEAK_RECOGNITION_MARKERS)
+            and bool(id_signals or attribute_signals or unique_signals or _has_vehicle_signal(combined))
+        )
     )
+    checkin_individual_combo = (
+        "签到" in combined
+        and bool(REIDENTIFY_PSEUDONYM_USER_RE.search(combined))
+        and bool(time_signals or location_signals)
+        and (
+            _has(combined, ("唯一", "连续", "轨迹", "移动至", "依次", "最活跃", "锁定", "推断", "推测", "还原"))
+            or len(re.findall(r"\d{1,2}:\d{2}", combined)) >= 2
+        )
+    )
+    unique_trajectory_combo = bool(REIDENTIFY_UNIQUE_TRAJECTORY_RE.search(combined))
+    call_graph_combo = bool(REIDENTIFY_CALL_GRAPH_RE.search(combined))
     direct_id_signals = _matching(
         combined,
         ("user_id", "userid", "imei", "imsi", "手机号", "电话号码", "车牌"),
@@ -1238,6 +1331,9 @@ def _reidentify_finding(unit: DetectionUnit) -> CompositeFinding | None:
         or telecom_combo
         or traffic_combo
         or identity_combo
+        or checkin_individual_combo
+        or unique_trajectory_combo
+        or call_graph_combo
         or generic_combo
         or trajectory_combo
         or sensitive_small_combo
@@ -1401,7 +1497,50 @@ def _domain_finding(unit: DetectionUnit) -> CompositeFinding | None:
             or _has(combined, ("内部告警规则", "设备分组规则", "备用通信链路", "临时调度预案"))
         )
     )
-    matched = phone_combo or network_combo or video_combo or yearbook_combo or document_combo
+    infra_vulnerability_combo = (
+        data_type in {"satellite_remote_sensing", "network_flow", "phone_network", "statistical_yearbook"}
+        and _has(
+            combined,
+            (
+                "应急指挥专网",
+                "公安专网",
+                "政务专网",
+                "通信核心网",
+                "信令监测节点",
+                "通信骨干网",
+                "城市生命线",
+                "主供水干管",
+                "供水管网",
+                "供水调度中心",
+                "危化品作业资质",
+            ),
+        )
+        and _has(
+            combined,
+            (
+                "脆弱点",
+                "脆弱性",
+                "应急响应盲区",
+                "无备用环网",
+                "备用路由",
+                "弱口令保护",
+                "未配置 dnssec",
+                "信令漏洞",
+                "专网切片",
+                "专网用户分组",
+                "单线供水",
+                "夜间仅保留",
+            ),
+        )
+    )
+    matched = (
+        phone_combo
+        or network_combo
+        or video_combo
+        or yearbook_combo
+        or document_combo
+        or infra_vulnerability_combo
+    )
     if not matched:
         return None
 

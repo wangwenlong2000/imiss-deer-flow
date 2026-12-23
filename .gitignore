@@ -170,6 +170,7 @@ outputs/skill-tests/
 
 # Local street embedding runtime and downloaded model weights
 /.runtime/streetmodel/
+/.runtime/patch_netvlad/
 /models/streetmodel/
 
 # Local task materials, scenario media and raw evaluation outputs

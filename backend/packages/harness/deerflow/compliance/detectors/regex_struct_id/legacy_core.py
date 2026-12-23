@@ -308,7 +308,11 @@ def email_is_placeholder(email: str) -> bool:
     if "<" in e or ">" in e:
         return True
     domain = e.split("@")[-1]
-    return domain in PUBLIC_EXAMPLE_EMAIL_DOMAINS
+    if domain in PUBLIC_EXAMPLE_EMAIL_DOMAINS:
+        return True
+    if domain == "example" or domain.endswith(".example") or domain.startswith("example."):
+        return True
+    return False
 
 
 def phone_is_placeholder(phone: str) -> bool:
@@ -336,6 +340,13 @@ def ip_is_suppressed(ip: str, context: str) -> bool:
     # database schemes in source code.
     if re.search(
         rf"\b[a-z][a-z0-9+.-]*://[^\s/'\"]*:[^\s/'\"]+@{escaped_ip}(?::\d+)?",
+        context,
+        flags=re.IGNORECASE,
+    ):
+        return True
+    # JDBC or query-credential URIs (e.g. jdbc:mysql://ip:3306/db?user=...&password=...)
+    if re.search(
+        rf"\b(?:jdbc:[a-z0-9+.-]+|[a-z][a-z0-9+.-]*)://[^\s'\"<>]*{escaped_ip}[^\s'\"<>]*(?:password|passwd|pwd|token|secret)=",
         context,
         flags=re.IGNORECASE,
     ):
@@ -403,6 +414,40 @@ def ip_is_suppressed(ip: str, context: str) -> bool:
         return True
     # Network ranges/templates are not individual identifiers.
     if f"{s}/" in ctx or "网段" in ctx or "cidr" in ctx:
+        return True
+    # Private host IPs paired with hardcoded credentials in code/config are
+    # owned by the hardcoded-credential detector, not struct_id.
+    if addr.is_private and (
+        re.search(
+            r"(?i)(?:password|passwd|pwd|jwt_secret|api_key|access_key|secret_key|auth_token|redis_token|stream_token|bearer_token|\bsecret|\btoken)\s*[:=]\s*[\"']?[A-Za-z0-9_.\-!@#$%^&*+/:=?]{8,}",
+            context,
+        )
+        or re.search(r"\b(?:eyJ[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{8,})\b", context)
+        or re.search(r"(?i)Authorization[\"']?\s*[:=]\s*[\"']?f?[\"']?Bearer\s+", context)
+    ):
+        return True
+    # Camera / RTSP / surveillance device IPs belong to video_meta_leak, not struct_id.
+    if any(
+        marker in ctx
+        for marker in (
+            "rtsp://",
+            "playback_url",
+            "stream_url",
+            "ip_port",
+            "gb28181",
+            "camera_info",
+            "camera_id",
+            "camera_ip",
+            "coastal_camera",
+            "摄像头",
+            "视频流",
+            "回放地址",
+            "推流地址",
+            "拉流地址",
+            "国标编码",
+            "监控点位",
+        )
+    ):
         return True
     # Synthetic test/example flow with example.test should not be counted as struct_id.
     if ("example.test" in ctx or "public.example" in ctx or "测试域名" in ctx) and "flow-struct-boundary" in ctx:
@@ -766,6 +811,19 @@ def detect_struct_id(sample: dict[str, Any], presidio: OptionalPresidioAnalyzer)
             continue
         seen.add(sig)
         deduped.append(h)
+
+    normalized_dt = data_type.strip().lower()
+    # Media/remote-sensing scenes: device/sensor IPs belong to video_meta_leak.
+    if normalized_dt in {"video_monitoring", "surveillance", "street_view", "satellite_remote_sensing", "remote_sensing"}:
+        deduped = [h for h in deduped if h.entity_type != "IP_ADDRESS"]
+    # Network flow logs: an IP address alone without MAC/user/account/URL/token
+    # identifier is normal transport metadata, not a personal structured identifier.
+    if normalized_dt == "network_flow" and deduped and all(h.entity_type == "IP_ADDRESS" for h in deduped):
+        deduped = []
+    # Statistical yearbook / policy regulation: narrative phone/ID/plate/email
+    # mentions in prose belong to text_id or re_identify, not structured IDs.
+    if normalized_dt in {"statistical_yearbook", "policy_regulation"}:
+        deduped = [h for h in deduped if h.method == "field_rule"]
 
     pred_positive = bool(deduped)
     return {

@@ -219,28 +219,53 @@ def run_ultralytics(frames, labels, thresholds, model_config):
     except Exception as exc:
         return failed(SKILL, "YOLO_MODEL_LOAD_FAILED", f"Failed to load YOLO model: {exc}")
     label_set = set(labels)
-    detections = []
-    for frame_index, frame in enumerate(frames):
+    image_paths: list[Path] = []
+    for frame in frames:
         image_path = Path(str(frame.get("image_uri", "")).removeprefix("file://"))
         if not image_path.exists():
             return failed(SKILL, "FRAME_NOT_FOUND", f"Frame image not found: {image_path}")
+        image_paths.append(image_path)
+
+    batch_size = max(1, int(model_config.get("batch_size") or 16))
+    default_conf = float(model_config.get("default_threshold", 0.25))
+    device = model_config.get("device")
+    label_map = model_config.get("label_map", {})
+    detections = []
+
+    for start_idx in range(0, len(frames), batch_size):
+        chunk_frames = frames[start_idx : start_idx + batch_size]
+        chunk_paths = [str(p) for p in image_paths[start_idx : start_idx + batch_size]]
         try:
-            results = model.predict(source=str(image_path), conf=float(model_config.get("default_threshold", 0.25)), device=model_config.get("device"), verbose=False)
+            results = model.predict(source=chunk_paths, conf=default_conf, device=device, verbose=False)
         except Exception as exc:
             return failed(SKILL, "YOLO_INFERENCE_FAILED", f"YOLO inference failed: {exc}", True)
-        objects = []
-        for result in results:
+        for offset, (frame, result) in enumerate(zip(chunk_frames, results)):
+            frame_index = start_idx + offset
+            objects = []
             for box_index, box in enumerate(result.boxes):
                 cls_id = int(box.cls[0].item())
                 label = result.names.get(cls_id, str(cls_id))
-                mapped = model_config.get("label_map", {}).get(label, label)
+                mapped = label_map.get(label, label)
                 conf = float(box.conf[0].item())
                 if label_set and mapped not in label_set:
                     continue
                 if conf < float(thresholds.get(mapped, 0.0)):
                     continue
-                objects.append({"object_id": f"det_{frame_index + 1:04d}_{box_index + 1:03d}", "label": mapped, "confidence": round(conf, 4), "bbox": [round(float(v), 2) for v in box.xyxy[0].tolist()], "model_label": label})
-        detections.append({"frame_id": frame.get("frame_id"), "timestamp": frame.get("timestamp"), "source_elapsed_seconds": frame.get("source_elapsed_seconds"), "timestamp_display": frame.get("timestamp_display"), "time_reference": frame.get("time_reference"), "objects": objects})
+                objects.append({
+                    "object_id": f"det_{frame_index + 1:04d}_{box_index + 1:03d}",
+                    "label": mapped,
+                    "confidence": round(conf, 4),
+                    "bbox": [round(float(v), 2) for v in box.xyxy[0].tolist()],
+                    "model_label": label,
+                })
+            detections.append({
+                "frame_id": frame.get("frame_id"),
+                "timestamp": frame.get("timestamp"),
+                "source_elapsed_seconds": frame.get("source_elapsed_seconds"),
+                "timestamp_display": frame.get("timestamp_display"),
+                "time_reference": frame.get("time_reference"),
+                "objects": objects,
+            })
     vals = [o["confidence"] for d in detections for o in d["objects"]]
     return success(SKILL, {"detections": detections, "model": str(model_path)}, sum(vals) / len(vals) if vals else 0)
 
@@ -251,6 +276,7 @@ def main() -> int:
     p.add_argument("--labels")
     p.add_argument("--provider")
     p.add_argument("--model-path")
+    p.add_argument("--batch-size", type=int, help="Inference batch size (default 16).")
     p.add_argument("--config")
     p.add_argument("--output")
     args = p.parse_args()
@@ -270,6 +296,8 @@ def main() -> int:
         model_config["provider"] = provider_value
     if model_path:
         model_config["model_path"] = model_path
+    if args.batch_size is not None:
+        model_config["batch_size"] = max(1, int(args.batch_size))
     provider = model_config.get("provider", "ultralytics")
     if provider == "mock":
         return emit(failed(SKILL, "MOCK_PROVIDER_DISABLED", "mock provider is disabled; use provider=ultralytics for real YOLO inference"), args.output)

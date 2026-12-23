@@ -201,12 +201,14 @@ def iter_detection_objects(detections: list[dict[str, Any]]):
 
 SKILL = "human-review-routing"
 
+
 def main() -> int:
-    p = argparse.ArgumentParser(description="Route event candidates to manual review or auto-pass.")
+    p = argparse.ArgumentParser(description="Route event candidates to auto-pass, manual review, or priority review.")
     p.add_argument("--input", help="Optional JSON payload; CLI flags override matching fields.")
     p.add_argument("--event-json")
     p.add_argument("--camera-health-json")
     p.add_argument("--review-threshold", type=float)
+    p.add_argument("--require-evidence", action="store_true", help="Flag events missing evidence frames/artifacts for review.")
     p.add_argument("--config")
     p.add_argument("--output")
     args = p.parse_args()
@@ -216,35 +218,61 @@ def main() -> int:
     camera_health = load_dict(args.camera_health_json) if args.camera_health_json else input_dict(input_data, "camera_health")
     event_type = event.get("event_type")
     review_thresholds = config.get("review_thresholds", {})
-    threshold = args.review_threshold if args.review_threshold is not None else float(input_value(input_data, "review_threshold", default=review_thresholds.get(event_type, config.get("default_review_threshold", 0.85))))
+    threshold = (
+        args.review_threshold
+        if args.review_threshold is not None
+        else float(input_value(input_data, "review_threshold", default=review_thresholds.get(event_type, config.get("default_review_threshold", 0.85))))
+    )
     high_risk = set(config.get("high_risk_event_types", []))
-    reasons = []
+    reasons: list[str] = []
     if float(event.get("confidence", 0)) < threshold:
         reasons.append("confidence_below_threshold")
-    if event.get("event_type") in high_risk:
+    if event_type in high_risk:
         reasons.append("high_risk_event_type")
-    if camera_health.get("health_status") == "degraded":
+    health_status = str(camera_health.get("health_status") or "").lower()
+    if health_status == "degraded":
         reasons.append("camera_health_degraded")
+    elif health_status in {"offline", "unavailable"}:
+        reasons.append("camera_health_unavailable")
     if event.get("affects_enforcement"):
         reasons.append("affects_enforcement")
-    data = {"event_id": event.get("event_id"), "review_required": bool(reasons), "reasons": reasons, "review_threshold": threshold, "queue": "manual_review" if reasons else "auto_pass"}
+
+    require_evidence = args.require_evidence or bool(input_value(input_data, "require_evidence", default=False))
+    if require_evidence:
+        has_evidence = bool(
+            event.get("evidence_frame_ids")
+            or event.get("evidence")
+            or event.get("image_uri")
+            or event.get("clip_uri")
+        )
+        if not has_evidence:
+            reasons.append("incomplete_evidence")
+
+    is_priority = any(r in {"high_risk_event_type", "affects_enforcement", "camera_health_unavailable"} for r in reasons)
+    if not reasons:
+        review_tier = "auto_pass"
+        priority_level = "none"
+    elif is_priority:
+        review_tier = "priority_review"
+        priority_level = "high"
+    else:
+        review_tier = "manual_review"
+        priority_level = "normal"
+
+    data = {
+        "event_id": event.get("event_id"),
+        "review_required": bool(reasons),
+        "reasons": reasons,
+        "review_threshold": threshold,
+        "queue": "manual_review" if reasons else "auto_pass",
+        "review_tier": review_tier,
+        "priority_level": priority_level,
+    }
     return emit(success(SKILL, data), args.output)
+
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except SkillInputError as exc:
-        raise SystemExit(
-            emit(
-                {
-                    "skill": SKILL,
-                    "version": VERSION,
-                    "status": "failed",
-                    "error_code": exc.code,
-                    "message": exc.message,
-                    "retryable": False,
-                    "detail": {},
-                },
-                argv_output(),
-            )
-        )
+        raise SystemExit(emit(failed(SKILL, exc.code, exc.message), argv_output()))
