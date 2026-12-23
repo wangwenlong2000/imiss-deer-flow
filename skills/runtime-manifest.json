@@ -15408,7 +15408,8 @@
         "can_run_standalone": true,
         "can_compose_with": [
           "data-analysis",
-          "chart-visualization"
+          "chart-visualization",
+          "patch-netvlad-matcher"
         ]
       },
       "input_contract": {
@@ -15469,8 +15470,8 @@
         "unknown_behavior": "No fallback guarantee is inferred when source inventory does not document one."
       },
       "source_hashes": {
-        "skills/custom/street_view_image/location-matcher/SKILL.md": "f345a0595dcdf38044987d408347fb0b7d2d09706189538cb8baf8ae08ec2301",
-        "skills/custom/street_view_image/location-matcher/router_card.json": "4807f406a4f5b7d94d29cc76b648f2d115af387b5df84025c116557bfc5d9bcf",
+        "skills/custom/street_view_image/location-matcher/SKILL.md": "3d5bead289761d5a07bbce0610d1ab403dd2419f020c4f0247c1f8c9d8f37cee",
+        "skills/custom/street_view_image/location-matcher/router_card.json": "cf2487163ea06234dc475b083bc62f8b75e46944614c48afe7b8815e6973a694",
         "skills/custom/street_view_image/location-matcher/scripts/es_get_mapping.py": "6a4399a5b071d0ebd13e512c7154856a91dbd36a7f981ea2afd4d8bfe2baf4ec",
         "skills/custom/street_view_image/location-matcher/scripts/es_list_indices.py": "dfb8452b153ed22c22c4d1cf10dafce86b7fda07c5e2590317cda845a49f90f1",
         "skills/custom/street_view_image/location-matcher/scripts/es_query_dsl.py": "d9d66f5914bd97d2ad9eb9f32d648ab0bc4a8d9250651ff2cb51124ad820a0c4",

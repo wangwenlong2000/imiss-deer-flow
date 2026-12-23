@@ -200,6 +200,12 @@ def iter_detection_objects(detections: list[dict[str, Any]]):
             yield enriched
 
 SKILL = "video-segment-extraction"
+SHARED_ROOT = Path(__file__).resolve().parents[2]
+if str(SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(SHARED_ROOT))
+
+from _shared.common import sha256_file  # noqa: E402
+
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Extract an MP4 clip around an event time.")
@@ -221,55 +227,56 @@ def main() -> int:
     event_id = args.event_id or input_value(input_data, "event_id") or event.get("event_id")
     raw_segment_uri = args.raw_segment_uri or input_value(input_data, "raw_segment_uri") or event.get("raw_segment_uri")
     event_time = args.event_time or args.start_time or input_value(input_data, "event_time", "start_time") or event.get("event_time") or event.get("start_time")
-    if not event_time:
-        return emit(failed(SKILL, "MISSING_EVENT", "--event-time or --start-time is required"), args.output)
+    raw_elapsed = args.event_elapsed_seconds if args.event_elapsed_seconds is not None else input_value(input_data, "event_elapsed_seconds", default=event.get("event_elapsed_seconds"))
+    if not event_time and raw_elapsed is None:
+        return emit(failed(SKILL, "MISSING_EVENT", "--event-time, --start-time, or --event-elapsed-seconds is required"), args.output)
     if not event_id:
         return emit(failed(SKILL, "MISSING_EVENT_ID", "--event-id or input.event_id is required"), args.output)
     if not raw_segment_uri:
         return emit(failed(SKILL, "MISSING_RAW_SEGMENT", "--raw-segment-uri or input.raw_segment_uri is required"), args.output)
-    event_elapsed = args.event_elapsed_seconds if args.event_elapsed_seconds is not None else float(input_value(input_data, "event_elapsed_seconds", default=event.get("event_elapsed_seconds", 0.0)))
+    event_elapsed = float(raw_elapsed) if raw_elapsed is not None else 0.0
     pre_seconds = args.pre_seconds if args.pre_seconds is not None else int(input_value(input_data, "pre_seconds", default=10))
     post_seconds = args.post_seconds if args.post_seconds is not None else int(input_value(input_data, "post_seconds", default=10))
     source = Path(str(raw_segment_uri).removeprefix("file://"))
+    if not source.exists() or not source.is_file():
+        return emit(failed(SKILL, "SOURCE_NOT_FOUND", f"Source video not found: {source}"), args.output)
     out_dir = Path(args.output_dir or input_value(input_data, "output_dir") or config.get("output_dir", "outputs")) / "evidence"
-    
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return emit(failed(SKILL, "OUTPUT_DIR_UNAVAILABLE", f"Could not create output directory: {out_dir}: {exc}", True), args.output)
+    if not shutil.which("ffmpeg"):
+        return emit(failed(SKILL, "FFMPEG_MISSING", "ffmpeg is required but was not found in PATH", False), args.output)
+
     out = out_dir / f"{event_id}_clip.mp4"
-    actual_pre = pre_seconds
-    if source.exists():
-        if not shutil.which("ffmpeg"):
-            return emit(failed(SKILL, "FFMPEG_MISSING", "ffmpeg is required but was not found in PATH", False), args.output)
-        start_offset = max(0.0, event_elapsed - pre_seconds)
-        actual_pre = event_elapsed - start_offset
-        cmd = ["ffmpeg", "-y", "-ss", str(start_offset), "-i", str(source), "-t", str(pre_seconds + post_seconds), "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", str(out)]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            return emit(failed(SKILL, "FFMPEG_CLIP_FAILED", "FFmpeg failed to extract evidence clip", True, {"stderr": result.stderr[-2000:]}), args.output)
-        uri = str(out)
-    else:
-        out.write_text(f"clip:{event_id}:{raw_segment_uri}\n", encoding="utf-8")
-        uri = str(out)
-    data = {"event_id": event_id, "clip_uri": uri, "start_time": iso_add_seconds(event_time, -actual_pre), "end_time": iso_add_seconds(event_time, post_seconds)}
+    start_offset = max(0.0, event_elapsed - pre_seconds)
+    actual_pre = event_elapsed - start_offset
+    clip_duration = actual_pre + post_seconds
+    cmd = [
+        "ffmpeg", "-y", "-ss", str(start_offset), "-i", str(source),
+        "-t", str(clip_duration), "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", str(out),
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0 or not out.exists() or out.stat().st_size == 0:
+        return emit(failed(SKILL, "FFMPEG_CLIP_FAILED", "FFmpeg failed to extract evidence clip", True, {"stderr": result.stderr[-2000:]}), args.output)
+
+    data = {
+        "event_id": event_id,
+        "clip_uri": str(out),
+        "source_video_uri": str(source),
+        "time_reference": "absolute" if event_time else "relative",
+        "start_time": iso_add_seconds(event_time, -actual_pre) if event_time else None,
+        "end_time": iso_add_seconds(event_time, post_seconds) if event_time else None,
+        "start_elapsed_seconds": round(start_offset, 3),
+        "end_elapsed_seconds": round(start_offset + clip_duration, 3),
+        "file_size_bytes": out.stat().st_size,
+        "hash": sha256_file(out),
+    }
     return emit(success(SKILL, data), args.output)
+
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except SkillInputError as exc:
-        raise SystemExit(
-            emit(
-                {
-                    "skill": SKILL,
-                    "version": VERSION,
-                    "status": "failed",
-                    "error_code": exc.code,
-                    "message": exc.message,
-                    "retryable": False,
-                    "detail": {},
-                },
-                argv_output(),
-            )
-        )
+        raise SystemExit(emit(failed(SKILL, exc.code, exc.message), argv_output()))

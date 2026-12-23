@@ -200,44 +200,106 @@ def iter_detection_objects(detections: list[dict[str, Any]]):
             yield enriched
 
 SKILL = "duplicate-event-merge"
+DEFAULT_TIME_WINDOW_SECONDS = 60.0
+
+
+def _event_span_seconds(event: dict[str, Any]) -> tuple[float | None, float | None]:
+    s_el = event.get("start_elapsed_seconds")
+    e_el = event.get("end_elapsed_seconds")
+    if s_el is not None or e_el is not None:
+        s = float(s_el if s_el is not None else e_el)
+        e = float(e_el if e_el is not None else s_el)
+        return (min(s, e), max(s, e))
+    st = event.get("start_time") or event.get("event_time")
+    et = event.get("end_time") or st
+    if st:
+        try:
+            s = parse_time(str(st)).timestamp()
+            e = parse_time(str(et)).timestamp() if et else s
+            return (min(s, e), max(s, e))
+        except (TypeError, ValueError):
+            return (None, None)
+    return (None, None)
+
+
+def _within_time_window(a: dict[str, Any], b: dict[str, Any], window_seconds: float) -> bool:
+    sa, ea = _event_span_seconds(a)
+    sb, eb = _event_span_seconds(b)
+    if sa is None or sb is None:
+        return True
+    assert ea is not None and eb is not None
+    # Overlapping or gap <= window_seconds
+    gap = max(sb - ea, sa - eb, 0.0)
+    return gap <= window_seconds
+
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Merge duplicate event candidates.")
+    p = argparse.ArgumentParser(description="Merge duplicate event candidates within a time window.")
     p.add_argument("--input", help="Optional JSON payload; CLI flags override matching fields.")
     p.add_argument("--events-json")
+    p.add_argument("--time-window-seconds", type=float, help="Max gap in seconds to merge same-key events (default 60).")
+    p.add_argument("--config")
     p.add_argument("--output")
     args = p.parse_args()
     input_data = load_input(args.input)
-    merged = {}; duplicates = []
+    config = load_config(args.config)
+    window_seconds = (
+        args.time_window_seconds
+        if args.time_window_seconds is not None
+        else float(input_value(input_data, "time_window_seconds", default=config.get("dedup_time_window_seconds", DEFAULT_TIME_WINDOW_SECONDS)))
+    )
+
+    buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    ordered_merged: list[dict[str, Any]] = []
+    duplicates: list[dict[str, Any]] = []
     events = load_list(args.events_json, "events") if args.events_json else input_list(input_data, "events")
+
     for event in events:
-        key = (event.get("camera_id"), event.get("event_type"), event.get("roi_id"), tuple(sorted(event.get("related_tracks", []))))
-        if key not in merged:
-            merged[key] = dict(event); merged[key]["merged_event_ids"] = []
+        if not isinstance(event, dict):
             continue
-        cur = merged[key]
-        cur["confidence"] = max(float(cur.get("confidence", 0)), float(event.get("confidence", 0)))
-        cur["start_time"] = min(filter(None, [cur.get("start_time"), event.get("start_time")]), default=None)
-        cur["end_time"] = max(filter(None, [cur.get("end_time"), event.get("end_time")]), default=None)
-        cur["merged_event_ids"].append(event.get("event_id"))
-        duplicates.append({"main_event_id": cur.get("event_id"), "merged_event_id": event.get("event_id")})
-    return emit(success(SKILL, {"events": list(merged.values()), "duplicates": duplicates}), args.output)
+        key = (
+            event.get("camera_id"),
+            event.get("event_type"),
+            event.get("roi_id"),
+            tuple(sorted(str(t) for t in (event.get("related_tracks") or []))),
+        )
+        matched_cur = None
+        for candidate in buckets[key]:
+            if _within_time_window(candidate, event, window_seconds):
+                matched_cur = candidate
+                break
+        if matched_cur is None:
+            entry = dict(event)
+            entry["merged_event_ids"] = []
+            entry["merge_basis"] = {"time_window_seconds": window_seconds, "matched_fields": ["camera_id", "event_type", "roi_id", "related_tracks"]}
+            buckets[key].append(entry)
+            ordered_merged.append(entry)
+            continue
+
+        matched_cur["confidence"] = max(float(matched_cur.get("confidence", 0)), float(event.get("confidence", 0)))
+        matched_cur["start_time"] = min(filter(None, [matched_cur.get("start_time"), event.get("start_time")]), default=None)
+        matched_cur["end_time"] = max(filter(None, [matched_cur.get("end_time"), event.get("end_time")]), default=None)
+        if matched_cur.get("start_elapsed_seconds") is not None or event.get("start_elapsed_seconds") is not None:
+            vals = [float(v) for v in (matched_cur.get("start_elapsed_seconds"), event.get("start_elapsed_seconds")) if v is not None]
+            matched_cur["start_elapsed_seconds"] = min(vals)
+        if matched_cur.get("end_elapsed_seconds") is not None or event.get("end_elapsed_seconds") is not None:
+            vals = [float(v) for v in (matched_cur.get("end_elapsed_seconds"), event.get("end_elapsed_seconds")) if v is not None]
+            matched_cur["end_elapsed_seconds"] = max(vals)
+        # Union evidence frame IDs if present
+        ev_frames = list(dict.fromkeys([*(matched_cur.get("evidence_frame_ids") or []), *(event.get("evidence_frame_ids") or [])]))
+        if ev_frames:
+            matched_cur["evidence_frame_ids"] = ev_frames
+        matched_cur["merged_event_ids"].append(event.get("event_id"))
+        duplicates.append({"main_event_id": matched_cur.get("event_id"), "merged_event_id": event.get("event_id")})
+
+    return emit(
+        success(SKILL, {"events": ordered_merged, "duplicates": duplicates, "time_window_seconds": window_seconds}),
+        args.output,
+    )
+
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except SkillInputError as exc:
-        raise SystemExit(
-            emit(
-                {
-                    "skill": SKILL,
-                    "version": VERSION,
-                    "status": "failed",
-                    "error_code": exc.code,
-                    "message": exc.message,
-                    "retryable": False,
-                    "detail": {},
-                },
-                argv_output(),
-            )
-        )
+        raise SystemExit(emit(failed(SKILL, exc.code, exc.message), argv_output()))

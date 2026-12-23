@@ -92,7 +92,8 @@
     ],
     "defer_when": [
       "已经明确指定一个底层 skill 且只需执行该 skill"
-    ]
+    ],
+    "is_scene_entrypoint": true
   },
   "source": {
     "skill_dir": "skills/custom/city-video-intelligence",

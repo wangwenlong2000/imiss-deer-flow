@@ -162,6 +162,32 @@ class EsClient:
         _, payload = self.request("POST", f"{index}/_search", body, ok={200})
         return [hit.get("_source", {}) for hit in payload.get("hits", {}).get("hits", [])]
 
+    def search_all(self, index: str, body: dict[str, Any], *, page_size: int = 500, max_videos: int = 10000) -> tuple[list[dict[str, Any]], int, bool]:
+        docs: list[dict[str, Any]] = []
+        search_after = None
+        total_matched = 0
+        while len(docs) < max_videos:
+            req_body = dict(body)
+            req_body["size"] = min(page_size, max_videos - len(docs))
+            req_body["track_total_hits"] = True
+            req_body["sort"] = [{"_doc": "asc"}]
+            if search_after is not None:
+                req_body["search_after"] = search_after
+            _, payload = self.request("POST", f"{index}/_search", req_body, ok={200})
+            hits_obj = payload.get("hits", {})
+            total_raw = hits_obj.get("total", {})
+            total_matched = int(total_raw.get("value", 0) if isinstance(total_raw, dict) else (total_raw or 0))
+            hits = hits_obj.get("hits", [])
+            if not hits:
+                break
+            for hit in hits:
+                docs.append(hit.get("_source", {}))
+            search_after = hits[-1].get("sort")
+            if not search_after or len(hits) < req_body["size"]:
+                break
+        truncated = total_matched > len(docs)
+        return docs, total_matched, truncated
+
 
 def parse_time_bucket(value: str | None) -> str:
     if not value:
@@ -255,7 +281,21 @@ def build_query(args: argparse.Namespace, input_data: dict[str, Any]) -> dict[st
         time_range["lte"] = args.end_time
     if time_range:
         filters.append({"range": {"started_at": time_range}})
-    return {"size": 1000, "_source": {"excludes": ["vector"]}, "query": {"bool": {"filter": filters, "must": [{"match_all": {}}]}}}
+    return {
+        "size": 500,
+        "_source": {
+            "includes": [
+                "video_id",
+                "camera_id",
+                "started_at",
+                "object_summary.by_label",
+                "tracks_summary.total_tracks",
+                "tracks_summary.movement_states",
+            ],
+            "excludes": ["vector", "video_vector-Qwen3-VL-Embedding-2B_urban_governance"],
+        },
+        "query": {"bool": {"filter": filters, "must": [{"match_all": {}}]}},
+    }
 
 
 def main() -> int:
@@ -269,6 +309,7 @@ def main() -> int:
     parser.add_argument("--detections-json")
     parser.add_argument("--tracks-json")
     parser.add_argument("--group-by", default="label,camera,time,movement")
+    parser.add_argument("--max-videos", type=int, default=10000, help="Pagination cap across ES index (default 10000).")
     parser.add_argument("--config")
     parser.add_argument("--output")
     args = parser.parse_args()
@@ -282,20 +323,30 @@ def main() -> int:
     tracks = load_list(args.tracks_json, "tracks") if args.tracks_json else input_value(input_data, "tracks", default=[])
     detections = detections if isinstance(detections, list) else []
     tracks = tracks if isinstance(tracks, list) else []
+    group_dims = [x.strip() for x in args.group_by.split(",") if x.strip()]
+    dim_map = {"label": "by_label", "camera": "by_camera", "time": "by_time_bucket", "movement": "movement_states"}
     if detections or tracks:
         data = stats_from_local(detections, tracks)
-        data["group_by"] = [x.strip() for x in args.group_by.split(",") if x.strip()]
+        for dim, key in dim_map.items():
+            if group_dims and dim not in group_dims:
+                data.pop(key, None)
+        data["group_by"] = group_dims
         return emit(success(data), args.output)
     config = load_config(args.config)
     try:
         es = EsClient(config)
-        docs = es.search(args.index, build_query(args, input_data))
+        docs, total_matched, truncated = es.search_all(args.index, build_query(args, input_data), max_videos=max(1, args.max_videos))
     except EsError as exc:
         return emit(failed(exc.code, exc.message, exc.retryable, exc.detail), args.output)
     data = stats_from_docs(docs)
-    data["group_by"] = [x.strip() for x in args.group_by.split(",") if x.strip()]
+    for dim, key in dim_map.items():
+        if group_dims and dim not in group_dims:
+            data.pop(key, None)
+    data["group_by"] = group_dims
     data["index"] = args.index
     data["matched_videos"] = len(docs)
+    data["total_matched_videos"] = total_matched
+    data["truncated"] = truncated
     return emit(success(data), args.output)
 
 

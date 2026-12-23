@@ -29,7 +29,7 @@ DEFAULT_SOURCE_INDEX = "citybrain-video-library"
 DEFAULT_TARGET_INDEX = DEFAULT_SOURCE_INDEX
 DEFAULT_STORAGE_MODE = "in_place"
 DEFAULT_OWNER = "huangxiao"
-DEFAULT_STREETMODEL_BASE_URL = "http://219.245.185.245:3130"
+DEFAULT_STREETMODEL_BASE_URL = "http://127.0.0.1:3130"
 DEFAULT_STREETMODEL_MODEL = "Qwen3-VL-Embedding-2B"
 DEFAULT_STREETMODEL_VECTOR_FIELD = "video_vector-Qwen3-VL-Embedding-2B_urban_governance"
 DEFAULT_STREETMODEL_DIMS = 2048
@@ -693,30 +693,36 @@ def embed_video_as_image_frames(
     source_path: Path,
     embedder: Any,
     preprocess_cfg: dict[str, Any],
+    *,
+    start_seconds: float | None = None,
+    clip_duration: float | None = None,
 ) -> tuple[list[float], dict[str, Any]]:
     if not shutil.which("ffmpeg"):
         raise EmbeddingError("FFMPEG_MISSING", "ffmpeg is required to extract video frames for image embedding", False)
 
     metadata = probe_video_metadata(source_path)
     duration = metadata.get("duration_seconds")
+    effective_duration = clip_duration if (clip_duration is not None and clip_duration > 0) else duration
     sample_fps = float(preprocess_cfg["sample_fps"])
     requested_frames = int(preprocess_cfg["image_frame_count"])
     frame_count = requested_frames
     effective_fps = sample_fps
-    if duration:
-        frame_count = min(requested_frames, max(1, math.ceil(duration * sample_fps)))
-        effective_fps = frame_count / duration
+    if effective_duration:
+        frame_count = min(requested_frames, max(1, math.ceil(effective_duration * sample_fps)))
+        effective_fps = frame_count / effective_duration
 
     with tempfile.TemporaryDirectory(prefix="video-image-frames-") as temp_dir:
         output_pattern = Path(temp_dir) / "frame-%04d.jpg"
         fps_value = format_ffmpeg_float(effective_fps)
         max_width = int(preprocess_cfg["proxy_max_width"])
         vf = f"fps={fps_value},scale='min({max_width},iw)':-2"
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(source_path),
+        cmd = ["ffmpeg", "-y"]
+        if start_seconds is not None and start_seconds > 0:
+            cmd.extend(["-ss", format_ffmpeg_float(start_seconds)])
+        cmd.extend(["-i", str(source_path)])
+        if clip_duration is not None and clip_duration > 0:
+            cmd.extend(["-t", format_ffmpeg_float(clip_duration)])
+        cmd.extend([
             "-vf",
             vf,
             "-frames:v",
@@ -724,7 +730,7 @@ def embed_video_as_image_frames(
             "-q:v",
             "3",
             str(output_pattern),
-        ]
+        ])
         result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         frame_paths = sorted(Path(temp_dir).glob("frame-*.jpg"))
         if result.returncode != 0:
@@ -913,7 +919,7 @@ class StreetModelEmbedder:
         shape = data.get("shape")
         embeddings = data.get("embeddings")
         expected_shape = [len(items), self.dims]
-        if shape != expected_shape or not isinstance(embeddings, list) or len(embeddings) != len(items):
+        if (shape is not None and shape != expected_shape) or not isinstance(embeddings, list) or len(embeddings) != len(items):
             raise EmbeddingError(
                 "STREETMODEL_INVALID_RESPONSE",
                 f"StreetModel returned an invalid embedding shape: {shape}",
@@ -1230,6 +1236,7 @@ def main() -> int:
     parser.add_argument("--image-frame-count", type=int)
     parser.add_argument("--proxy-output-fps", type=float)
     parser.add_argument("--proxy-max-width", type=int)
+    parser.add_argument("--clip-seconds", type=float, default=0.0, help="Split long videos into time-windowed clip embeddings (e.g. 60s) when > 0.")
     parser.add_argument("--refresh", action="store_true", help="Accepted for workflow compatibility; target indices are refreshed automatically when writes complete.")
     parser.add_argument("--config")
     parser.add_argument("--output")
@@ -1296,6 +1303,70 @@ def main() -> int:
             es = EsClient(config)
             vector_dims = dims or DEFAULT_STREETMODEL_DIMS
             es.ensure_index(args.target_index, vector_dims, vector_field)
+            clip_seconds = float(args.clip_seconds or 0.0)
+            source_candidate = Path(str(args.video_uri).removeprefix("file://")).expanduser()
+            source_meta = probe_video_metadata(source_candidate) if (clip_seconds > 0 and source_candidate.is_file()) else {}
+            source_dur = source_meta.get("duration_seconds")
+            if clip_seconds > 0 and source_dur and source_dur > clip_seconds and preprocess_cfg.get("mode") == "image_frames":
+                base_doc = explicit_video_doc(str(source_candidate), args.video_id)
+                base_id = str(base_doc["video_id"])
+                segment_docs = []
+                seg_idx = 0
+                cur_start = 0.0
+                while cur_start < source_dur - 1e-3:
+                    seg_dur = min(clip_seconds, source_dur - cur_start)
+                    seg_vec, seg_prep = embed_video_as_image_frames(
+                        source_candidate, embedder, preprocess_cfg,
+                        start_seconds=cur_start, clip_duration=seg_dur,
+                    )
+                    seg_id = f"{base_id}__seg_{seg_idx:03d}"
+                    seg_doc = dict(base_doc)
+                    seg_doc["video_id"] = seg_id
+                    seg_doc["parent_video_id"] = base_id
+                    seg_doc["segment_index"] = seg_idx
+                    seg_doc["segment_start_seconds"] = round(cur_start, 3)
+                    seg_doc["segment_end_seconds"] = round(cur_start + seg_dur, 3)
+                    seg_doc["source_type"] = "local_file"
+                    seg_doc["owner"] = args.owner
+                    seg_doc["embedding_provider"] = provider
+                    seg_doc["embedding_model"] = model
+                    apply_video_embedding_metadata(seg_doc, seg_prep, None)
+                    seg_doc["video_embedding_dimensions"] = len(seg_vec)
+                    seg_doc[vector_field] = seg_vec
+                    seg_patch = dict(seg_doc)
+                    seg_patch.update(embedding_success_patch(seg_doc, args.owner, vector_field, seg_vec))
+                    es.update_doc(args.target_index, seg_id, seg_patch, doc_as_upsert=True)
+                    segment_docs.append({
+                        "video_id": seg_id,
+                        "parent_video_id": base_id,
+                        "segment_index": seg_idx,
+                        "segment_start_seconds": seg_doc["segment_start_seconds"],
+                        "segment_end_seconds": seg_doc["segment_end_seconds"],
+                        "dimensions": len(seg_vec),
+                        "vector_field": vector_field,
+                        "sampled_frames": seg_prep.get("sampled_frames"),
+                    })
+                    cur_start += clip_seconds
+                    seg_idx += 1
+                es.refresh(args.target_index)
+                return emit(
+                    success(
+                        {
+                            "target_index": args.target_index,
+                            "storage_mode": storage_mode,
+                            "owner": args.owner,
+                            "embedding_provider": provider,
+                            "embedding_model": model,
+                            "vector_field": vector_field,
+                            "clip_seconds": clip_seconds,
+                            "embedded_count": len(segment_docs),
+                            "failed_count": 0,
+                            "documents": segment_docs,
+                        }
+                    ),
+                    args.output,
+                )
+
             vector, prepared_video, copied_video_path = embed_streetmodel_video_source(
                 args.video_uri,
                 embedder,

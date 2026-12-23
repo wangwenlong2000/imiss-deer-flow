@@ -152,7 +152,11 @@ class EsClient:
             raise EsError("ES_CONNECTION_FAILED", f"Could not connect to Elasticsearch at {self.url}: {exc.reason}", True, {"url": self.url})
 
     def get_video(self, index: str, video_id: str) -> dict[str, Any] | None:
-        body = {"size": 1, "_source": {"excludes": ["vector"]}, "query": {"term": {"video_id": video_id}}}
+        body = {
+            "size": 1,
+            "_source": {"excludes": ["vector", "video_vector-Qwen3-VL-Embedding-2B_urban_governance"]},
+            "query": {"term": {"video_id": video_id}},
+        }
         _, payload = self.request("POST", f"{index}/_search", body, ok={200})
         hits = payload.get("hits", {}).get("hits", [])
         return hits[0].get("_source", {}) if hits else None
@@ -328,11 +332,12 @@ def generate_for_item(item: dict[str, Any], package_dir: Path, pre_seconds: floa
     artifacts.append({"type": "snapshot", "status": snapshot.get("status"), "result": snapshot})
     raw_segment_uri = item.get("raw_segment_uri")
     event_time = event.get("event_time") or event.get("start_time") or item.get("video", {}).get("started_at")
-    if raw_segment_uri and not event_time and event.get("event_elapsed_seconds") is not None:
-        event_time = datetime.now(timezone.utc).isoformat()
-    if raw_segment_uri and event_time:
-        clip_args = ["--event-id", str(event_id), "--raw-segment-uri", str(raw_segment_uri), "--event-time", str(event_time), "--pre-seconds", seconds_arg(pre_seconds), "--post-seconds", seconds_arg(post_seconds), "--output-dir", str(item_dir), "--output", str(item_dir / "clip.json")]
-        if event.get("event_elapsed_seconds") is not None:
+    has_elapsed = event.get("event_elapsed_seconds") is not None
+    if raw_segment_uri and (event_time or has_elapsed):
+        clip_args = ["--event-id", str(event_id), "--raw-segment-uri", str(raw_segment_uri), "--pre-seconds", seconds_arg(pre_seconds), "--post-seconds", seconds_arg(post_seconds), "--output-dir", str(item_dir), "--output", str(item_dir / "clip.json")]
+        if event_time:
+            clip_args.extend(["--event-time", str(event_time)])
+        if has_elapsed:
             clip_args.extend(["--event-elapsed-seconds", str(event["event_elapsed_seconds"])])
         if config_path:
             clip_args.extend(["--config", config_path])
