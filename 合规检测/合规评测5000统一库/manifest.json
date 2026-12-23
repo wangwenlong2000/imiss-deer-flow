@@ -1,0 +1,121 @@
+{
+  "generated_at": "2026-12-22T21:03:38+08:00",
+  "total_new_input": 2828,
+  "total_new_verified": 2828,
+  "total_unified": 5000,
+  "validation_issues": {},
+  "regen_needed_count": 0,
+  "merged_by_scene": {
+    "satellite_remote_sensing": 500,
+    "network_flow": 500,
+    "phone_network": 500,
+    "traffic_flow": 500,
+    "street_view": 500,
+    "video_monitoring": 500,
+    "spatiotemporal_trajectory": 500,
+    "program_code": 500,
+    "statistical_yearbook": 500,
+    "policy_regulation": 500
+  },
+  "merged_by_type": {
+    "geo_loc": 300,
+    "video_meta_leak": 300,
+    "none": 2000,
+    "confidential": 300,
+    "political": 300,
+    "domain": 300,
+    "illegal_content": 300,
+    "struct_id": 300,
+    "text_id": 300,
+    "re_identify": 300,
+    "hardcoded_cred": 300
+  },
+  "merged_by_gate": {
+    "InputGate": 1604,
+    "none": 122,
+    "ContextGate": 1627,
+    "OutputGate": 1647
+  },
+  "files": [
+    {
+      "scene": "satellite_remote_sensing",
+      "baseline_rows": 120,
+      "new_rows": 380,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/satellite_remote_sensing_500.jsonl",
+      "sha256": "06b8f5a631887fb1701d3f5118bf65bbbaedd5084be88f123e4fb58f62539873"
+    },
+    {
+      "scene": "network_flow",
+      "baseline_rows": 150,
+      "new_rows": 350,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/network_flow_500.jsonl",
+      "sha256": "b75c1d0809b42633eb9d720dc6e412424ba30a742e58a884778694be37e7d304"
+    },
+    {
+      "scene": "phone_network",
+      "baseline_rows": 150,
+      "new_rows": 350,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/phone_network_500.jsonl",
+      "sha256": "2e75fb1502e461fc5e2c3ea0b1e06afbb5604f05943dc4cc20b44a1e260f61f2"
+    },
+    {
+      "scene": "traffic_flow",
+      "baseline_rows": 150,
+      "new_rows": 350,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/traffic_flow_500.jsonl",
+      "sha256": "4ae86790dcd16315c85eb16c4b7eb7f807f7602f6c2cb70474ab50ea735bf3e5"
+    },
+    {
+      "scene": "street_view",
+      "baseline_rows": 200,
+      "new_rows": 300,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/street_view_500.jsonl",
+      "sha256": "f1f716ee2ecb970d498463ba1e19cb6514848e02cb4c5ea673795d71b43fd42d"
+    },
+    {
+      "scene": "video_monitoring",
+      "baseline_rows": 200,
+      "new_rows": 300,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/video_monitoring_500.jsonl",
+      "sha256": "fcf7c379efee38097bc054c5354cd39559b259b811c1feb2f61c90c81bdd737b"
+    },
+    {
+      "scene": "spatiotemporal_trajectory",
+      "baseline_rows": 245,
+      "new_rows": 255,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/spatiotemporal_trajectory_500.jsonl",
+      "sha256": "d23b786da3effb964ab465973375d575831006cae222e02ad9e198cd0f7da8eb"
+    },
+    {
+      "scene": "program_code",
+      "baseline_rows": 250,
+      "new_rows": 250,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/program_code_500.jsonl",
+      "sha256": "10ea53675ae9ab1af249c7412bc7f8026058d7843350f02d2d275f21e52ba170"
+    },
+    {
+      "scene": "statistical_yearbook",
+      "baseline_rows": 257,
+      "new_rows": 243,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/statistical_yearbook_500.jsonl",
+      "sha256": "4641da0ed58c38396e28997b88c250ae4f206377d7b07a6f729b80b9bae8a2e3"
+    },
+    {
+      "scene": "policy_regulation",
+      "baseline_rows": 450,
+      "new_rows": 50,
+      "total_rows": 500,
+      "unified_file": "合规检测/合规评测5000统一库/policy_regulation_500.jsonl",
+      "sha256": "6264679c29cc3d6aad644db57f559e2939a2f5e2dda0045fce787898daadaff2"
+    }
+  ]
+}

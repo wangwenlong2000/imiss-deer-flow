@@ -44,6 +44,8 @@ from deerflow.compliance.contract import (
     RiskLocation,
 )
 
+from deerflow.compliance.linear_semantic import load_linear_model
+from .fast_index import FastTfidfKnnIndex
 from .row_builder import CONTENT_TEXT_SPEC, assert_spec_supported, build_row
 from .composite_risk import (
     CompositeFinding,
@@ -79,6 +81,7 @@ REASON_CODE = "ml_tfidf_knn_classifier"
 
 _model_lock = threading.Lock()
 _model_cache: dict[str, Any] = {}
+_index_cache: dict[str, FastTfidfKnnIndex] = {}
 
 
 def load_model(model_path: str | Path) -> Any:
@@ -103,10 +106,37 @@ def load_model(model_path: str | Path) -> Any:
         return model
 
 
+def load_index(model_path: str | Path) -> FastTfidfKnnIndex:
+    """Load (and memoize) the inverted-index accelerator for a model path."""
+    resolved = Path(model_path).resolve()
+    key = str(resolved)
+    cached = _index_cache.get(key)
+    if cached is not None:
+        return cached
+    with _model_lock:
+        cached = _index_cache.get(key)
+        if cached is not None:
+            return cached
+        existing_model = _model_cache.get(key)
+        if existing_model is not None:
+            index = FastTfidfKnnIndex(existing_model)
+        else:
+            from .vendor.model_detectors.tfidf_knn import TfidfKNNModel
+
+            index = FastTfidfKnnIndex.load_or_build(
+                resolved,
+                lambda: TfidfKNNModel.load(key),
+            )
+            _model_cache[key] = index.model
+        _index_cache[key] = index
+        return index
+
+
 def clear_model_cache() -> None:
     """Drop cached models (tests, model hot-swap)."""
     with _model_lock:
         _model_cache.clear()
+        _index_cache.clear()
 
 
 def _resolve_model_path(raw_path: str) -> Path:
@@ -130,7 +160,10 @@ class ModelTfidfKnnDetector:
     def __init__(self) -> None:
         self._params: dict[str, Any] = {}
         self._model: Any = None
+        self._index: FastTfidfKnnIndex | None = None
         self._model_path: Path | None = None
+        self._linear_model: Any = None
+        self._linear_model_path: str | None = None
         self._video_meta_leak_data_types: set[str] = set(DEFAULT_VIDEO_META_LEAK_DATA_TYPES)
 
     # ── contract ────────────────────────────────────────────────────────────
@@ -153,22 +186,56 @@ class ModelTfidfKnnDetector:
         else:
             raise ValueError("video_meta_leak_data_types must be a sequence or comma-separated string")
         self._model = None  # lazy: 0.2 s of load does not belong in setup either
+        self._index = None
+        raw_linear = self._params.get("linear_model_path")
+        self._linear_model_path = str(raw_linear).strip() if raw_linear else None
+        self._linear_model = None
 
     def detect(self, unit: DetectionUnit, ctx: DetectContext) -> Sequence[DetectionHit]:
         features = self._features(unit)
         if not features:
             return ()
 
-        model = self._ensure_model()
-        row = build_row(features=features, data_type=unit.data_type, gate=unit.gate)
-
         min_confidence = float(self._params.get("min_confidence", 0.35))
-        label, confidence, probabilities = model.predict(row, min_active_confidence=min_confidence)
-
-        neighbors = model.nearest_neighbors(row, limit=3)
-        top_similarity = float(neighbors[0]["similarity"]) if neighbors else 0.0
         min_similarity = float(self._params.get("min_similarity", 0.20))
-        evidence_features = model.explain(row, label, limit=12)
+        using_linear = False
+        linear_probs_all: dict[str, float] = {}
+
+        if self._linear_model_path:
+            linear = self._ensure_linear_model()
+            if linear is not None:
+                using_linear = True
+                best_all_label, best_all_prob, linear_probs_all = linear.predict_unit(unit)
+                linear_min_prob = float(self._params.get("linear_min_prob", 0.30))
+                per_label_th = {
+                    "video_meta_leak": float(self._params.get("linear_video_min_prob", linear_min_prob)),
+                    "re_identify": float(self._params.get("linear_reid_min_prob", linear_min_prob)),
+                    "domain": float(self._params.get("linear_domain_min_prob", linear_min_prob)),
+                }
+                if best_all_label in per_label_th and best_all_prob >= per_label_th[best_all_label]:
+                    label = best_all_label
+                    confidence = float(best_all_prob)
+                else:
+                    label = "none"
+                    confidence = float(linear_probs_all.get("none", 1.0 - best_all_prob))
+                probabilities = {
+                    k: float(linear_probs_all.get(k, 0.0))
+                    for k in MODEL_LABELS
+                }
+                neighbors = []
+                evidence_features = []
+                top_similarity = 1.0 if label != "none" else 0.0
+
+        if not using_linear:
+            index = self._ensure_index()
+            row = build_row(features=features, data_type=unit.data_type, gate=unit.gate)
+            label, confidence, probabilities, neighbors, evidence_features = index.infer(
+                row,
+                min_active_confidence=min_confidence,
+                neighbor_limit=3,
+                explain_limit=12,
+            )
+            top_similarity = float(neighbors[0]["similarity"]) if neighbors else 0.0
         model_allowed = self._label_allowed(label, unit)
 
         # The shipped character n-gram model can classify an explicit aggregate
@@ -190,6 +257,18 @@ class ModelTfidfKnnDetector:
             if self._label_allowed(finding.violation_type, unit)
             and self._input_video_scope_allowed(finding.violation_type, unit)
         )
+        # When the calibrated linear semantic model strongly identifies domain
+        # sensitive governance content while composite_risk only caught generic
+        # camera_id metadata, let the semantic domain verdict take precedence.
+        if (
+            using_linear
+            and label == "domain"
+            and confidence >= 0.45
+            and composite_findings
+            and all(f.violation_type == "video_meta_leak" for f in composite_findings)
+        ):
+            composite_findings = ()
+
         if composite_findings:
             # Structural evidence is authoritative when the model and the
             # backstop disagree. Prefer a finding with the model label when one
@@ -214,20 +293,38 @@ class ModelTfidfKnnDetector:
         if label == "none":
             return ()
 
-        # Types 8 and 10 are defined by source/field combinations, so a
-        # model-only match is not enough for them. Type 9 is output-only and
-        # its trained model signal remains the primary detector for prose
-        # answers that do not expose structured fields.
-        if label in {"video_meta_leak", "domain"} and not (
+        allow_direct = bool(self._params.get("allow_high_confidence_model_direct", False))
+        direct_min_similarity = float(self._params.get("direct_min_similarity", min_similarity))
+        direct_min_confidence = float(self._params.get("direct_min_confidence", min_confidence))
+        configured_direct_labels = self._params.get(
+            "direct_labels",
+            ("video_meta_leak", "re_identify", "domain"),
+        )
+        direct_labels = (
+            set(configured_direct_labels)
+            if isinstance(configured_direct_labels, (list, tuple, set, frozenset))
+            else {"video_meta_leak", "re_identify", "domain"}
+        )
+        high_conf_direct_ok = (
+            using_linear and label in direct_labels
+        ) or (
+            allow_direct
+            and label in direct_labels
+            and top_similarity >= direct_min_similarity
+            and float(confidence) >= direct_min_confidence
+        )
+
+        # Types 8 and 10 are defined by source/field combinations unless a
+        # high-confidence model-direct mode is explicitly enabled by config.
+        if label in {"video_meta_leak", "domain"} and not high_conf_direct_ok and not (
             label == "domain" and unit.data_type is None and unit.text_items
         ):
             logger.debug("compliance: dropping model-only %s without structural evidence", label)
             return ()
 
-        # Re-identification is a combination risk. A classifier-only label is
-        # not enough: traffic descriptions and policy prose can be close to
-        # the training neighbours without exposing an identifiable subject.
-        if label == "re_identify":
+        # Re-identification is a combination risk; allow model-direct only when
+        # high-confidence direct mode is explicitly enabled and OutputGate-scoped.
+        if label == "re_identify" and not high_conf_direct_ok:
             logger.debug("compliance: dropping model-only re-identify match")
             return ()
 
@@ -351,6 +448,16 @@ class ModelTfidfKnnDetector:
 
     def close(self) -> None:
         self._model = None
+        self._index = None
+        self._linear_model = None
+
+    def _ensure_linear_model(self) -> Any:
+        if self._linear_model is None and self._linear_model_path:
+            try:
+                self._linear_model = load_linear_model(self._linear_model_path)
+            except FileNotFoundError:
+                return None
+        return self._linear_model
 
     # ── internals ───────────────────────────────────────────────────────────
 
@@ -365,6 +472,19 @@ class ModelTfidfKnnDetector:
                 )
             self._model = load_model(self._model_path)
         return self._model
+
+    def _ensure_index(self) -> FastTfidfKnnIndex:
+        if self._index is None:
+            if self._model_path is None:
+                raise RuntimeError(f"{self.detector_id}: setup() was never called")
+            if not self._model_path.is_file():
+                raise FileNotFoundError(
+                    f"{self.detector_id}: model file not found at {self._model_path}. "
+                    "Model weights are gitignored; run `make compliance-assets` to unpack them from the delivery package."
+                )
+            self._index = load_index(self._model_path)
+            self._model = self._index.model
+        return self._index
 
     @staticmethod
     def _features(unit: DetectionUnit) -> dict[str, Any]:

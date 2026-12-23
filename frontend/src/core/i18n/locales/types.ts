@@ -119,6 +119,7 @@ export interface Translations {
     demoChats: string;
     agents: string;
     dataCenter: string;
+    compliance: string;
   };
 
   // Agents
@@ -153,6 +154,7 @@ export interface Translations {
     workspace: string;
     chats: string;
     dataCenter: string;
+    compliance: string;
   };
 
   // Workspace

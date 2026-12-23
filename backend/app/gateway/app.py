@@ -10,6 +10,7 @@ from app.gateway.routers import (
     agents,
     artifacts,
     channels,
+    compliance,
     data_center,
     mcp,
     memory,
@@ -187,6 +188,9 @@ This gateway provides custom endpoints for models, MCP configuration, skills, an
 
     # Data center API is mounted at /api/data-center
     app.include_router(data_center.router)
+
+    # Compliance QA & visual testing API is mounted at /api/compliance
+    app.include_router(compliance.router)
 
     # SkillRouter management API is mounted at /api/skill-router
     app.include_router(skill_router.router)

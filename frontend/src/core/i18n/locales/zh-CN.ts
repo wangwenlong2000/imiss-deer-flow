@@ -159,6 +159,7 @@ export const zhCN: Translations = {
     demoChats: "演示对话",
     agents: "智能体",
     dataCenter: "数据中心",
+    compliance: "合规检测",
   },
 
   // Agents
@@ -195,6 +196,7 @@ export const zhCN: Translations = {
     workspace: "工作区",
     chats: "对话",
     dataCenter: "数据中心",
+    compliance: "合规检测",
   },
 
   // Workspace
