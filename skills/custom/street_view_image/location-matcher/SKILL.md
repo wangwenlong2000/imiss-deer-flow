@@ -127,3 +127,9 @@ Elasticsearch 数据库的索引 `street` 中包含街景图像和相关位置�
 - 服务地址可通过项目 `sandbox.environment.STREETMODEL_BASE_URL` 注入。确认真实运维地址后再配置；不要轮询猜测服务器或改动索引。
 - 脚本返回 `MODEL_SERVICE_CONNECTION_FAILED`、`MODEL_SERVICE_TIMEOUT` 或 HTTP 错误时，报告连接失败及具体服务地址。不得把连接失败说成“未检索到匹配地点”，也不得仅凭招牌猜精确位置。
 - 检索出的候选必须逐一查看原图；不能查看时说明尚未完成视觉核验。
+
+## 按需升级几何精排（效率优先策略）
+
+本技能作为街景定位的**默认快通道**（负责文字/招牌/地址查询以及常规单张街景图在 ES `street` 索引中的快速检索）。以下情形按需升级或转交 `patch-netvlad-matcher`：
+- 当 ES `street` 召回的 Top-1 与 Top-2 分数接近、或 `view_image` 视觉审阅仍难以区分相似街景时，可调用 `/mnt/skills/custom/street_view_image/patch-netvlad-matcher/scripts/patch_localize.py --query "<查询图>" --source es --es-ids "<候选id1,id2,id3>" --top-k 3 --output-dir /mnt/user-data/outputs/patch-netvlad` 做 Patch-NetVLAD + RANSAC 几何精排裁决并生成匹配连线图；
+- 当用户直接上传 2 张街景图比对、要求维护/检索独立本地参考图库、或明确要求 Patch-NetVLAD / RANSAC 特征匹配连线图时，直接使用 `patch-netvlad-matcher`。

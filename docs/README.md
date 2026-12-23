@@ -4,6 +4,7 @@
 
 ## 常用入口
 
+- [最新源码更新内容说明（2026-12-07）](releases/更新内容说明_20261207.md)
 - [Linux amd64 rc4 配置与安装指南](operations/Linux-amd64-rc4-配置安装指南.md)
 - [基础版安装、备份与恢复](installation/README.md)
 - [当前 rc4 交付验收记录](acceptance/20261127-rc4.md)
