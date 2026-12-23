@@ -33,6 +33,23 @@ subnet:
 # Configure available LLM models for the agent to use
 
 models:
+  # Project acceptance model. Set these variables in your local environment;
+  # never commit a populated config.yaml or provider credentials.
+  - name: qwen3.6-35b-a3b
+    display_name: Qwen3.6-35B-A3B
+    use: langchain_openai:ChatOpenAI
+    model: qwen3.6-35b-a3b
+    base_url: $QWEN_BASE_URL
+    api_key: $QWEN_API_KEY
+    max_tokens: 8192
+    temperature: 0.0
+    supports_thinking: true
+    supports_vision: true
+    when_thinking_enabled:
+      extra_body:
+        enable_thinking: true
+        thinking_budget: 2048
+
   # Example: Volcengine (Doubao) model
   # - name: doubao-seed-1.8
   #   display_name: Doubao-Seed-1.8
@@ -302,6 +319,14 @@ sandbox:
 #   # Optional: Prefix for container names (default: deer-flow-sandbox)
 #   # container_prefix: deer-flow-sandbox
 #
+#   # Optional: attach dynamically created sandboxes to an existing Docker network.
+#   # This makes selected Compose services resolvable by DNS from the sandbox.
+#   # network: citybrain-internal
+#
+#   # Optional: explicit host mappings for services on the Docker host.
+#   # extra_hosts:
+#   #   host.docker.internal: host-gateway
+#
 #   # Optional: Additional mount directories from host to container
 #   # NOTE: Skills directory is automatically mounted from skills.path to skills.container_path
 #   # mounts:
@@ -309,6 +334,11 @@ sandbox:
 #   #   - host_path: /path/on/host
 #   #     container_path: /home/user/shared
 #   #     read_only: false
+#   #   # Street retrieval also needs candidate originals, mounted read-only.
+#   #   # Bind this path into backend containers too for graph-side view_image.
+#   #   - host_path: /mnt/nas/streetview_meta
+#   #     container_path: /mnt/nas/streetview_meta
+#   #     read_only: true
 #
 #   # Optional: Environment variables to inject into the sandbox container
 #   # Values starting with $ will be resolved from host environment variables
@@ -317,6 +347,15 @@ sandbox:
 #   #   DEBUG: "false"
 #   #   API_KEY: $MY_API_KEY        # Reads from host's MY_API_KEY env var
 #   #   DATABASE_URL: $DATABASE_URL  # Reads from host's DATABASE_URL env var
+#   #   STREETMODEL_BASE_URL: http://172.17.0.1:3130  # Local services/streetmodel deployment
+#   #   PATCH_NETVLAD_BASE_URL: http://172.17.0.1:3131  # Local services/patch_netvlad deployment
+#   #   STREET_GEOCODING_BASE_URL: https://photon.komoot.io
+#   #   # For multiple sandboxes, mount one shared rate-limit directory here.
+#   #   # Address results themselves are cached in each thread workspace.
+#   #   STREET_GEOCODING_CACHE_DIR: /mnt/street-geocoding-cache
+#   # If an older sandbox image sets PROJ_LIB=/usr/share/proj, override PROJ_LIB
+#   # and PROJ_DATA with that image's rasterio/proj_data directory, and GDAL_DATA
+#   # with rasterio/gdal_data. Newly built images omit these global overrides.
 
 # Option 3: Provisioner-managed AIO Sandbox (docker-compose-dev)
 # Each sandbox_id gets a dedicated Pod in k3s, managed by the provisioner.
@@ -523,7 +562,7 @@ checkpointer:
 # Compliance Violation Detection
 # ==============================================================================
 # One engine, one detector set, one disposition matrix, three gates.
-# See docs/compliance-detector-integration-guide.md to add a detector.
+# See docs/compliance/compliance-detector-integration-guide.md to add a detector.
 #
 # Disabled by default: a half-configured compliance gate that blocks real
 # traffic is worse than one that is switched off, so turning it on is deliberate.

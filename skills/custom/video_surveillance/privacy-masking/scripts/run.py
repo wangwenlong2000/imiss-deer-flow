@@ -200,8 +200,14 @@ def iter_detection_objects(detections: list[dict[str, Any]]):
             yield enriched
 
 SKILL = "privacy-masking"
+SHARED_ROOT = Path(__file__).resolve().parents[2]
+if str(SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(SHARED_ROOT))
 
-def mask_image(uri: str, regions: list[dict[str, Any] | list[float]], method: str):
+from _shared.common import SUPPORTED_MASK_METHODS, apply_image_mask_cv2, sha256_file  # noqa: E402
+
+
+def mask_image(uri: str, regions: list[dict[str, Any] | list[float]], method: str, strength: int = 20, output_image: str | None = None):
     try:
         import cv2
     except ModuleNotFoundError:
@@ -210,15 +216,28 @@ def mask_image(uri: str, regions: list[dict[str, Any] | list[float]], method: st
     image = cv2.imread(str(path))
     if image is None:
         return failed(SKILL, "IMAGE_READ_FAILED", f"Could not read image: {path}")
-    for region in regions:
-        bbox = region.get("bbox", region) if isinstance(region, dict) else region
-        x1, y1, x2, y2 = [max(0, int(v)) for v in bbox]
-        roi = image[y1:y2, x1:x2]
-        if roi.size:
-            image[y1:y2, x1:x2] = cv2.GaussianBlur(roi, (31, 31), 0)
-    out = path.with_name(f"{path.stem}_masked{path.suffix}")
-    cv2.imwrite(str(out), image)
-    return success(SKILL, {"uri": str(out), "privacy_masked": True, "masked_regions": regions, "method": method})
+    masked_count = apply_image_mask_cv2(image, regions, method=method, strength=strength)
+    if masked_count == 0:
+        return failed(SKILL, "EMPTY_MASK_REGIONS", "No sensitive region overlapped the image bounds")
+    out = Path(output_image) if output_image else path.with_name(f"{path.stem}_masked{path.suffix}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(out), image):
+        return failed(SKILL, "IMAGE_WRITE_FAILED", f"Could not write masked image: {out}")
+    return success(
+        SKILL,
+        {
+            "uri": str(out),
+            "source_image_uri": str(path),
+            "privacy_masked": True,
+            "masked_regions": regions,
+            "masked_region_count": masked_count,
+            "method": method,
+            "strength": strength,
+            "file_size_bytes": out.stat().st_size,
+            "sha256": sha256_file(out),
+        },
+    )
+
 
 def valid_regions(regions: list[dict[str, Any] | list[float]]) -> tuple[bool, str]:
     if not regions:
@@ -235,24 +254,37 @@ def valid_regions(regions: list[dict[str, Any] | list[float]]) -> tuple[bool, st
             return False, f"sensitive_regions[{index}].bbox must satisfy x2 > x1 and y2 > y1"
     return True, ""
 
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Mask sensitive regions in an evidence image.")
     p.add_argument("--input", help="Optional JSON payload; CLI flags override matching fields.")
     p.add_argument("--image-uri", "--uri", dest="uri")
     p.add_argument("--sensitive-regions-json")
-    p.add_argument("--method")
+    p.add_argument("--method", help="gaussian_blur (default), pixelate, or solid")
+    p.add_argument("--strength", type=int, help="Blur/pixelate strength (default 20)")
+    p.add_argument("--output-image", help="Optional explicit masked image output path.")
     p.add_argument("--disabled", action="store_true")
     p.add_argument("--config")
     p.add_argument("--output")
     args = p.parse_args()
     input_data = load_input(args.input)
     config = load_config(args.config)
+    privacy_cfg = config.get("privacy_masking", {}) if isinstance(config.get("privacy_masking"), dict) else {}
     uri = args.uri or input_value(input_data, "image_uri", "uri")
     if not uri:
         return emit(failed(SKILL, "MISSING_URI", "--image-uri or input.uri is required"), args.output)
-    enabled = not args.disabled and not bool(input_value(input_data, "disabled", default=False)) and config.get("privacy_masking", {}).get("enabled", True)
+    enabled = not args.disabled and not bool(input_value(input_data, "disabled", default=False)) and privacy_cfg.get("enabled", True)
     regions = load_list(args.sensitive_regions_json, "sensitive_regions") if args.sensitive_regions_json else input_list(input_data, "sensitive_regions")
-    method = args.method or input_value(input_data, "method", default="gaussian_blur")
+    raw_method = str(args.method or input_value(input_data, "method") or privacy_cfg.get("method") or "gaussian_blur").strip().lower()
+    method_aliases = {"blur": "gaussian_blur", "mosaic": "pixelate", "black": "solid", "fill": "solid"}
+    method = method_aliases.get(raw_method, raw_method)
+    if method not in SUPPORTED_MASK_METHODS:
+        return emit(
+            failed(SKILL, "UNSUPPORTED_METHOD", f"method must be one of {list(SUPPORTED_MASK_METHODS)}, got {method!r}"),
+            args.output,
+        )
+    strength = args.strength or int(input_value(input_data, "strength", default=0) or 0) or int(privacy_cfg.get("strength") or 20)
+    output_image = args.output_image or input_value(input_data, "output_image")
     if not enabled:
         return emit(success(SKILL, {"uri": uri, "privacy_masked": False, "masked_regions": []}), args.output)
     ok, message = valid_regions(regions)
@@ -260,26 +292,12 @@ def main() -> int:
         return emit(failed(SKILL, "MISSING_SENSITIVE_REGIONS", message), args.output)
     path = Path(str(uri).removeprefix("file://"))
     if not path.exists():
-        # 此前这里返回的是 success + privacy_masked=true，等于在文件根本不存在时
-        # 谎称已经完成打码。下游会把一张不存在的图当成已脱敏证据对外发布。
         return emit(failed(SKILL, "IMAGE_NOT_FOUND", f"Evidence image not found: {path}"), args.output)
-    return emit(mask_image(uri, regions, config.get("privacy_masking", {}).get("method", method)), args.output)
+    return emit(mask_image(uri, regions, method, strength=strength, output_image=output_image), args.output)
+
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except SkillInputError as exc:
-        raise SystemExit(
-            emit(
-                {
-                    "skill": SKILL,
-                    "version": VERSION,
-                    "status": "failed",
-                    "error_code": exc.code,
-                    "message": exc.message,
-                    "retryable": False,
-                    "detail": {},
-                },
-                argv_output(),
-            )
-        )
+        raise SystemExit(emit(failed(SKILL, exc.code, exc.message), argv_output()))

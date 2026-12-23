@@ -312,7 +312,7 @@ def test_audit_contains_scene_permission_and_request_facts(scene_engine):
                 intent_type="analysis",
             ),
             "public_release",
-            ("refuse", "desensitize"),
+            ("refuse",),
         ),
     ],
 )

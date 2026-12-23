@@ -5,7 +5,7 @@
 # `detectors/<name>/manifest.yaml` 里 —— 那是单一事实来源。
 # 检测器目录搬走或删掉，声明跟着走，这个文件顶多多一行无效条目。
 #
-# 新增检测器接入方式见 docs/compliance-detector-integration-guide.md：
+# 新增检测器接入方式见 docs/compliance/compliance-detector-integration-guide.md：
 #   1. 在 backend/packages/harness/deerflow/compliance/detectors/<你的名字>/ 下放 manifest.yaml
 #   2. 写一个满足 deerflow.compliance.contract.Detector 协议的实现
 #      （进程内 Python / 子进程 CLI / HTTP 服务，三选一）
@@ -39,19 +39,36 @@ detectors:
     # 重新调这个值之前请先跑：
     #   make compliance-eval-model      # 看整体指标
     # 并重新统计上面的相似度分布，不要凭感觉调。
-    params: {}
+    params:
+      model_path: models/compliance/ml_detector_v2_5000_20pct.json
+      linear_model_path: models/compliance/linear_semantic_v2_20pct.npz
+      linear_min_prob: 0.30
+      linear_domain_min_prob: 0.28
+      linear_video_min_prob: 0.32
+      linear_reid_min_prob: 0.42
+      allow_high_confidence_model_direct: true
+      direct_min_similarity: 0.20
+      direct_min_confidence: 0.50
 
   # ── 第 1-7 类规则检测器 ──────────────────────────────────────────────────
   - { id: regex_struct_id, enabled: true } # 1 结构化标识符泄露
   - { id: regex_geo_loc, enabled: true } # 2 精确地理位置泄露
   # 第 3/6/7 类来自 workspace 顶层 compliance_detectors 交付包；适配说明见
-  # docs/compliance-delivered-detectors-integration.md。第 6/7 类的边界样本
+  # docs/compliance/compliance-delivered-detectors-integration.md。第 6/7 类的边界样本
   # 复核使用当前对话实际选择的模型，由三道合规闸随请求传入。
-  - { id: entropy_hardcoded_cred, enabled: true } # 3 硬编码凭证泄露（仅 InputGate）
+  - id: entropy_hardcoded_cred # 3 InputGate 主检，OutputGate 兜底，ContextGate 一期不重复检
+    enabled: true
+    params:
+      linear_backstop_path: models/compliance/linear_semantic_v2_20pct.npz
+      linear_backstop_min_prob: 0.65
   # 第 4/5 类共用 V4 规则核心，运行时按命中结果输出独立违规类型。
   - id: rule_illegal_political_v4
     enabled: true
-    params: {}
+    params:
+      linear_backstop_path: models/compliance/linear_semantic_v2_20pct.npz
+      linear_political_min_prob: 0.46
+      linear_illegal_min_prob: 0.65
+      linear_min_margin: 0.18
   - { id: keyword_illegal_content, enabled: false } # 4 违法有害内容
   - { id: keyword_political, enabled: false } # 5 政治敏感内容
   - id: ner_text_id # 6 自由文本标识符泄露
@@ -68,3 +85,5 @@ detectors:
       llm_max_content_chars: 2500
       llm_max_output_tokens: 512
       llm_timeout_seconds: 7
+      linear_backstop_path: models/compliance/linear_semantic_v2_20pct.npz
+      linear_backstop_min_prob: 0.35

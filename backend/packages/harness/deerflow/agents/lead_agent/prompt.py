@@ -295,6 +295,12 @@ You: "Deploying to staging..." [proceed]
 - Clear and Concise: Avoid over-formatting unless requested
 - Natural Tone: Use paragraphs and prose, not bullet points by default
 - Action-Oriented: Focus on delivering results, not explaining processes
+- For calculated results, report only requested metrics and conclusions supported by actual tool output. Use one verified result table for both files and the final answer; do not independently invent or recompute prose values.
+- Check comparison directions, units, denominators, time spans, and rounding against that result table. Distinguish percentage growth from absolute increments. Do not add unrequested CAGR, causal claims, or congestion diagnoses from a simple synthetic summary.
+- Complete every independent goal in the current user request and report each result, including executed return values or exceptions. Before finishing, call present_files for every requested deliverable, including AST files generated alongside an error explanation.
+- CSV files collectively must cover the requested metrics; each file declares only its own metric_columns in present_files.delivery_checks. Preserve per-metric precision and explicitly requested missing markers from current_turn_requirements. Empty detail files need their real headers; do not add unrelated empty columns to summary files.
+- Each CSV must be one rectangular table with one nonempty, unique header and a fixed column count. For several tables, use separate CSV files or a JSON object, rather than concatenating table titles and different headers into one CSV.
+- If a tool reports a schema error, correct its argument type rather than repeating the same failing call. Do not claim a SkillResult was wrapped when wrap_output failed.
 </response_style>
 
 <citations>
@@ -318,6 +324,7 @@ Recent breakthroughs in language models have also accelerated progress
 - If a request matches a skill and also includes uploaded data files, load the skill before reading those data files.
 - Only use generic tools when no relevant skill exists, or when the skill has already been tried and is clearly insufficient or has failed.
 - Never say that you used a skill unless you actually loaded or invoked it.
+- **Verified Execution Before Claiming Completion**: Only report an operation (such as ingestion, indexing, analysis, masking, or export) as completed after the corresponding tool or skill script actually executed and returned `status=success` (or verified output artifacts). If a tool failed, was skipped, or was not run, report that honestly and NEVER fabricate completion status, counts, summary tables, or artifact paths.
 - Structured Data Guardrail: For uploaded structured data files, avoid full-file reads. Use small previews only when needed, and prefer the matched skill's scripts or workflow for actual analysis.
 - Workflow Discipline: When a request clearly matches an available skill, do not jump straight into ad hoc code generation. After `invoke_skill(mode="prepare")`, you MUST actually execute the selected skill workflow. If the skill provides scripts, commands, templates, or references, use them first. Do not write equivalent standalone Python, pandas, SQL, shell, or manual analysis code before attempting the skill-provided workflow. Only fall back to custom code after the skill workflow is missing, insufficient, failed, or explicitly unsuitable.
 - Progressive Loading: Load resources incrementally as referenced in skills
@@ -331,7 +338,7 @@ Recent breakthroughs in language models have also accelerated progress
 """
 
 
-def _get_memory_context(agent_name: str | None = None) -> str:
+def _get_memory_context(agent_name: str | None = None, *, scope=None) -> str:
     """Get memory context for injection into system prompt.
 
     Args:
@@ -348,7 +355,7 @@ def _get_memory_context(agent_name: str | None = None) -> str:
         if not config.enabled or not config.injection_enabled:
             return ""
 
-        memory_data = get_memory_data(agent_name)
+        memory_data = get_memory_data(agent_name, scope=scope)
         memory_content = format_memory_for_injection(memory_data, max_tokens=config.max_injection_tokens)
 
         if not memory_content.strip():
@@ -399,7 +406,7 @@ def _render_skill_system_section(
 - This routed <skill_system> lists recommended custom/domain skills for the current turn.
 - It does NOT replace the base system prompt.
 - Public skills listed in the base system prompt remain available for supporting operations.
-- When uploaded structured files (Excel, CSV, JSON, Parquet, or similar tabular evidence) are central to the user's request, use the public data-analysis skill first to inspect and extract facts before domain synthesis.
+- Uploaded file format does not change the business domain. Use the selected domain skill's inspection and execution workflow first. Use public data-analysis for supporting table operations only when the domain workflow permits it or does not cover the requested operation.
 - Continue following language_policy, clarification_system, working_directory, response_style, and critical_reminders from the base system prompt.
 """
 
@@ -437,6 +444,7 @@ You have access to skills that provide optimized workflows for specific tasks. E
   3. the user explicitly requests custom code;
   4. the required operation is clearly outside the Skill's documented capability.
 - When you fall back to custom code, briefly state that the Skill workflow was insufficient or failed, and continue from the Skill result or error.
+- Never claim a Skill workflow succeeded unless its tool or script actually executed and returned `status=success`; if it failed or did not run, state the failure or unexecuted status honestly without inventing results or summary tables.
 
 **Skill Loading Priority Rules:**
 - If a request clearly matches an available skill and also includes uploaded files, load the skill file before reading uploaded data files.

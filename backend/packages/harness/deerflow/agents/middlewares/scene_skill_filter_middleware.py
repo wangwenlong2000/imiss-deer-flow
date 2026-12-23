@@ -18,6 +18,7 @@ from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
 
 from deerflow.agents.lead_agent.prompt import _render_skill_system_section
+from deerflow.routing.intent import load_scene_templates
 from deerflow.routing.schema import RoutingContext, SceneTask, SelectedSkill
 from deerflow.skills.loader import load_custom_skills
 
@@ -123,7 +124,8 @@ class SceneSkillFilterMiddleware(AgentMiddleware[AgentState]):
             for item in raw_scenes:
                 if isinstance(item, str) and item.strip() and item.strip() not in scenes:
                     scenes.append(item.strip())
-        return scenes
+        enabled = {str(config.get("scene") or key) for key, config in load_scene_templates().items()}
+        return [scene for scene in scenes if scene in enabled]
 
     @staticmethod
     def _last_user_text(messages: list[Any]) -> str | None:
@@ -194,14 +196,36 @@ class SceneSkillFilterMiddleware(AgentMiddleware[AgentState]):
                 scenes.update(item.strip() for item in value if isinstance(item, str) and item.strip())
         return scenes
 
+    @staticmethod
+    def _skill_routing_priority(skill_dir: Path) -> tuple[int, int]:
+        """Return (is_scene_entrypoint_flag, priority) from router_card.json."""
+        card_path = skill_dir / "router_card.json"
+        if not card_path.exists():
+            return (0, 0)
+        try:
+            card = json.loads(card_path.read_text(encoding="utf-8"))
+        except Exception:
+            return (0, 0)
+        policy = card.get("routing_policy") if isinstance(card, dict) else None
+        if not isinstance(policy, dict):
+            return (0, 0)
+        is_entry = 1 if policy.get("is_scene_entrypoint") else 0
+        try:
+            prio = int(policy.get("priority") or 0)
+        except (TypeError, ValueError):
+            prio = 0
+        return (is_entry, prio)
+
     def _scene_custom_skills(self, scenes: list[str]):
         scene_set = set(scenes)
-        matched = []
-        for skill in load_custom_skills(enabled_only=True):
+        matched: list[tuple[tuple[int, int], int, Any]] = []
+        for idx, skill in enumerate(load_custom_skills(enabled_only=True)):
             skill_scenes = self._skill_scenes(skill.skill_dir)
             if skill_scenes & scene_set:
-                matched.append(skill)
-        return matched
+                matched.append((self._skill_routing_priority(skill.skill_dir), idx, skill))
+        # Sort scene entrypoints and higher-priority skills first; preserve load order on ties.
+        matched.sort(key=lambda item: (-item[0][0], -item[0][1], item[1]))
+        return [item[2] for item in matched]
 
     @staticmethod
     def _container_base_path() -> str:
@@ -232,16 +256,30 @@ class SceneSkillFilterMiddleware(AgentMiddleware[AgentState]):
             routed_mode=True,
         )
         scene_text = ", ".join(scenes) if scenes else "none"
+        entrypoints = [s.name for s in skills if self._skill_routing_priority(s.skill_dir)[0] == 1]
+        entry_hint = (
+            f" Recommended scene entrypoint skill(s) (listed first): {', '.join(entrypoints)} 鈥?"
+            "start from the scene entrypoint for multi-step, role-based, or capability-boundary requests "
+            "unless the user explicitly targets a single low-level skill."
+            if entrypoints
+            else ""
+        )
         note = (
             "\nScene skill filter result: SkillRouter ranking is disabled. "
             f"Detected scene(s): {scene_text}. "
-            "The listed custom/domain skills are all enabled skills for the detected scene. "
+            "The listed custom/domain skills are all enabled skills for the detected scene (ordered by priority). "
             "Treat them as an allowed candidate set, choose the specific matching skill or skills for the task, "
-            "and then load only the chosen skill file(s). Public skills from the base prompt remain available.\n"
+            "and then load only the chosen skill file(s). Only load skills listed in <available_skills> or public skills from the base prompt."
+            f"{entry_hint}\n"
         )
         if query:
             note += f"Task: {query}\n"
-        content = content.replace("\n**Current Available Skills:**", note + "\n**Current Available Skills:**")
+        if "\n**Current Available Skills:**" in content:
+            content = content.replace("\n**Current Available Skills:**", note + "\n**Current Available Skills:**", 1)
+        elif "\n**Skills are located at:**" in content:
+            content = content.replace("\n**Skills are located at:**", note + "\n**Skills are located at:**", 1)
+        else:
+            content = content + note
         return HumanMessage(
             name="routing_skill_guidance",
             content=content,

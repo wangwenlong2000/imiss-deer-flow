@@ -200,35 +200,35 @@ def iter_detection_objects(detections: list[dict[str, Any]]):
             yield enriched
 
 SKILL = "evidence-snapshot"
+SHARED_ROOT = Path(__file__).resolve().parents[2]
+if str(SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(SHARED_ROOT))
 
-def read_bytes(uri: str) -> bytes:
-    path = Path(uri.removeprefix("file://"))
-    return path.read_bytes() if path.exists() else uri.encode("utf-8")
+from _shared.common import apply_image_mask_cv2, sha256_file  # noqa: E402
+
 
 def apply_mask_if_needed(uri: str, config: dict[str, Any], regions: list[dict[str, Any]]):
-    if not config.get("privacy_masking", {}).get("enabled", True):
-        return uri, False
+    privacy_cfg = config.get("privacy_masking", {}) if isinstance(config.get("privacy_masking"), dict) else {}
+    if not privacy_cfg.get("enabled", True) or not regions:
+        return uri, False, None
     path = Path(uri.removeprefix("file://"))
     if not path.exists():
-        return uri, False
+        return uri, False, "IMAGE_NOT_FOUND"
     try:
         import cv2
     except ModuleNotFoundError:
-        return uri, False
+        return uri, False, "OPENCV_MISSING"
     image = cv2.imread(str(path))
     if image is None:
-        return uri, False
-    for region in regions:
-        bbox = region.get("bbox", region)
-        x1, y1, x2, y2 = [max(0, int(v)) for v in bbox]
-        roi = image[y1:y2, x1:x2]
-        if roi.size:
-            image[y1:y2, x1:x2] = cv2.GaussianBlur(roi, (31, 31), 0)
-    if regions:
-        out = path.with_name(f"{path.stem}_masked{path.suffix}")
-        cv2.imwrite(str(out), image)
-        return str(out), True
-    return uri, False
+        return uri, False, "IMAGE_READ_FAILED"
+    method = str(privacy_cfg.get("method") or "gaussian_blur")
+    strength = int(privacy_cfg.get("strength") or 20)
+    apply_image_mask_cv2(image, regions, method=method, strength=strength)
+    out = path.with_name(f"{path.stem}_masked{path.suffix}")
+    if not cv2.imwrite(str(out), image):
+        return uri, False, "IMAGE_WRITE_FAILED"
+    return str(out), True, None
+
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Create snapshot evidence for an event.")
@@ -247,45 +247,67 @@ def main() -> int:
     if not event_id:
         return emit(failed(SKILL, "MISSING_EVENT_ID", "event_id is required"), args.output)
     frames = load_list(args.frames_json, "frames") if args.frames_json else input_list(input_data, "frames")
-    evidence_ids = set(event.get("evidence_frame_ids", []))
-    frame = next((f for f in frames if f.get("frame_id") in evidence_ids), frames[0] if frames else {})
-    source_uri = frame.get("image_uri") or event.get("image_uri") or f"event://{event_id}"
-    source = Path(source_uri.removeprefix("file://"))
+    evidence_ids = [str(x) for x in (event.get("evidence_frame_ids") or []) if x]
+    evidence_id_set = set(evidence_ids)
+    matched_frame = next((f for f in frames if str(f.get("frame_id") or "") in evidence_id_set), None)
+    if evidence_id_set and matched_frame is None and not event.get("image_uri"):
+        return emit(
+            failed(
+                SKILL,
+                "EVIDENCE_FRAME_NOT_FOUND",
+                f"None of evidence_frame_ids {evidence_ids} were found in provided frames",
+            ),
+            args.output,
+        )
+    frame = matched_frame if matched_frame is not None else (frames[0] if frames else {})
+    source_uri = frame.get("image_uri") or event.get("image_uri")
+    if not source_uri:
+        return emit(
+            failed(SKILL, "SOURCE_NOT_FOUND", f"No source image_uri available for event {event_id}"),
+            args.output,
+        )
+    source = Path(str(source_uri).removeprefix("file://"))
+    if not source.exists() or not source.is_file():
+        return emit(
+            failed(SKILL, "SOURCE_NOT_FOUND", f"Evidence source image not found: {source}"),
+            args.output,
+        )
     output_dir = args.output_dir or input_value(input_data, "output_dir") or config.get("output_dir", "outputs")
     out_dir = Path(output_dir) / "evidence"
-    
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return emit(failed(SKILL, "OUTPUT_DIR_UNAVAILABLE", f"Could not create output directory: {out_dir}: {exc}", True), args.output)
-    if source.exists():
-        evidence_path = out_dir / f"{event_id}_snapshot{source.suffix or '.jpg'}"
-        shutil.copyfile(source, evidence_path)
-        evidence_uri = str(evidence_path)
-    else:
-        evidence_uri = str(out_dir / f"{event_id}_snapshot.txt")
-        Path(evidence_uri).write_bytes(source_uri.encode("utf-8"))
+
+    evidence_path = out_dir / f"{event_id}_snapshot{source.suffix or '.jpg'}"
+    shutil.copyfile(source, evidence_path)
+    evidence_uri = str(evidence_path)
+
     regions = load_list(args.sensitive_regions_json, "sensitive_regions") if args.sensitive_regions_json else input_list(input_data, "sensitive_regions")
-    evidence_uri, masked = apply_mask_if_needed(evidence_uri, config, regions)
-    digest = sha256(read_bytes(evidence_uri)).hexdigest()
-    data = {"evidence_id": f"EVD_{uuid4().hex[:8]}", "event_id": event_id, "type": "snapshot", "uri": evidence_uri, "hash": f"sha256:{digest}", "created_at": utc_now_iso(), "privacy_masked": masked}
+    evidence_uri, masked, mask_err = apply_mask_if_needed(evidence_uri, config, regions)
+    if mask_err:
+        return emit(failed(SKILL, mask_err, f"Failed to mask evidence snapshot: {mask_err}"), args.output)
+
+    final_path = Path(evidence_uri)
+    data = {
+        "evidence_id": f"EVD_{uuid4().hex[:8]}",
+        "event_id": event_id,
+        "type": "snapshot",
+        "uri": evidence_uri,
+        "source_image_uri": str(source),
+        "frame_id": frame.get("frame_id"),
+        "timestamp": frame.get("timestamp") or event.get("event_time") or event.get("start_time"),
+        "camera_id": frame.get("camera_id") or event.get("camera_id"),
+        "file_size_bytes": final_path.stat().st_size,
+        "hash": sha256_file(final_path),
+        "created_at": utc_now_iso(),
+        "privacy_masked": masked,
+    }
     return emit(success(SKILL, data), args.output)
+
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except SkillInputError as exc:
-        raise SystemExit(
-            emit(
-                {
-                    "skill": SKILL,
-                    "version": VERSION,
-                    "status": "failed",
-                    "error_code": exc.code,
-                    "message": exc.message,
-                    "retryable": False,
-                    "detail": {},
-                },
-                argv_output(),
-            )
-        )
+        raise SystemExit(emit(failed(SKILL, exc.code, exc.message), argv_output()))

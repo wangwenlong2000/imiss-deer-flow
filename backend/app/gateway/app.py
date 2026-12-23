@@ -4,11 +4,13 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.gateway.access_middleware import GatewayAccessMiddleware
 from app.gateway.config import get_gateway_config
 from app.gateway.routers import (
     agents,
     artifacts,
     channels,
+    compliance,
     data_center,
     mcp,
     memory,
@@ -154,6 +156,7 @@ This gateway provides custom endpoints for models, MCP configuration, skills, an
     )
 
     # CORS is handled by nginx - no need for FastAPI middleware
+    app.add_middleware(GatewayAccessMiddleware)
 
     # Include routers
     # Models API is mounted at /api/models
@@ -185,6 +188,9 @@ This gateway provides custom endpoints for models, MCP configuration, skills, an
 
     # Data center API is mounted at /api/data-center
     app.include_router(data_center.router)
+
+    # Compliance QA & visual testing API is mounted at /api/compliance
+    app.include_router(compliance.router)
 
     # SkillRouter management API is mounted at /api/skill-router
     app.include_router(skill_router.router)

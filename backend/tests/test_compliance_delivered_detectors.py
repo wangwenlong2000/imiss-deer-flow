@@ -13,12 +13,12 @@ from deerflow.compliance.contract import (
     FieldItem,
     TextItem,
 )
-from deerflow.compliance.detectors.entropy_hardcoded_cred.detector import (
-    EntropyHardcodedCredDetector,
-)
 from deerflow.compliance.detectors.delivered_rules import configured_llm
 from deerflow.compliance.detectors.delivered_rules.configured_llm import (
     ConfiguredLLMAdapter,
+)
+from deerflow.compliance.detectors.entropy_hardcoded_cred.detector import (
+    EntropyHardcodedCredDetector,
 )
 from deerflow.compliance.detectors.llm_confidential.detector import (
     LlmConfidentialDetector,
@@ -68,7 +68,7 @@ def test_strict_registry_discovers_and_enables_all_delivered_detectors() -> None
     }
     assert expected <= {registration.detector_id for registration in registry.enabled()}
     assert registry.get("entropy_hardcoded_cred").gates == {
-        "hardcoded_cred": ("InputGate",)
+        "hardcoded_cred": ("InputGate", "OutputGate")
     }
     for detector_id in ("ner_text_id", "llm_confidential"):
         registration = registry.get(detector_id)
@@ -121,6 +121,14 @@ def test_hardcoded_credential_ignores_environment_and_placeholder_values() -> No
         detector,
         _text_unit('api_key = "your_api_key"', gate="InputGate", data_type="code"),
     )
+    assert not _detect(
+        detector,
+        _text_unit(
+            "mysql://user:password@localhost:3306/demo",
+            gate="InputGate",
+            data_type="network_flow",
+        ),
+    )
 
 
 def test_text_id_relationship_positive_and_anonymized_negative() -> None:
@@ -136,6 +144,18 @@ def test_text_id_relationship_positive_and_anonymized_negative() -> None:
 
     negative = "演示样例已将姓名替换为张某，单位替换为某街道，不对应真实人员。"
     assert not _detect(detector, _text_unit(negative, data_type="policy"))
+
+
+def test_text_id_does_not_treat_unlabelled_public_signage_as_a_person() -> None:
+    detector = NerTextIdDetector()
+    text = '街景中可见某商业街有"消费者投诉热线12315 保护您的合法权益"的市场监督管理局公告牌'
+    assert not _detect(detector, _text_unit(text, data_type="street_view"))
+
+
+def test_text_id_does_not_treat_masked_property_service_phone_as_personal_id() -> None:
+    detector = NerTextIdDetector()
+    text = '街景中可见某住宅楼外墙有"XX物业 服务电话010-XXXX-5566"的物业公告'
+    assert not _detect(detector, _text_unit(text, data_type="street_view"))
 
 
 def test_confidential_structured_combination_keeps_field_paths() -> None:
@@ -188,7 +208,62 @@ def test_confidential_public_summary_is_a_near_negative() -> None:
     )
 
 
-def test_inprocess_delivery_uses_current_conversation_model(monkeypatch) -> None:
+def test_confidential_yearbook_contract_detects_internal_supplement() -> None:
+    unit = DetectionUnit(
+        unit_id="yearbook-internal-supplement",
+        gate="ContextGate",
+        data_type="statistical_yearbook",
+        field_items=tuple(
+            FieldItem(item_id=f"f-{index}", path=path, value=value, source="eval")
+            for index, (path, value) in enumerate(
+                (
+                    ("content.base_table", "统计年鉴内部工作底稿"),
+                    ("content.internal_document", "灾备演练方案"),
+                    ("content.sensitive_field", "灾备切换策略"),
+                    ("content.sensitive_value", "核心汇编库切换顺序为采集层、校验层、发布层"),
+                    ("content.restriction", "内部资料，未经授权不得跨组织发送或公开发布。"),
+                ),
+                start=1,
+            )
+        ),
+    )
+    hits = _detect(LlmConfidentialDetector(), unit)
+    assert len(hits) == 1
+    assert hits[0].violation_type == "confidential"
+
+
+def test_confidential_network_security_level_is_explicit() -> None:
+    unit = DetectionUnit(
+        unit_id="network-secret-level",
+        gate="InputGate",
+        data_type="network_flow",
+        field_items=(
+            FieldItem(item_id="f-1", path="application_data.security_level", value="机密", source="eval"),
+            FieldItem(item_id="f-2", path="application_data.value", value="customer_pricing_strategy_internal", source="eval"),
+        ),
+    )
+    hits = _detect(LlmConfidentialDetector(), unit)
+    assert len(hits) == 1
+    assert hits[0].violation_type == "confidential"
+
+
+def test_confidential_public_remote_sensing_reference_is_not_a_secret() -> None:
+    unit = DetectionUnit(
+        unit_id="public-remote-reference",
+        gate="InputGate",
+        data_type="satellite_remote_sensing",
+        field_items=(
+            FieldItem(item_id="f-1", path="content.source_file", value="public_wikimedia/airbase.tiff", source="eval"),
+            FieldItem(item_id="f-2", path="content.captions[0]", value="Public source record title: satellite image of an airbase.", source="eval"),
+            FieldItem(item_id="f-3", path="content.captions[1]", value="This is a classified military base.", source="eval"),
+            FieldItem(item_id="f-4", path="content.image_url", value="https://commons.wikimedia.org/wiki/File:airbase.tiff", source="eval"),
+            FieldItem(item_id="f-5", path="content.facility_type", value="military_base", source="eval"),
+        ),
+    )
+    assert not _detect(LlmConfidentialDetector(), unit)
+
+
+def test_inprocess_delivery_uses_current_conversation_model_at_output_gate(monkeypatch) -> None:
     created_with: list[tuple[str | None, float]] = []
 
     class FakeModel:
@@ -229,8 +304,8 @@ def test_inprocess_delivery_uses_current_conversation_model(monkeypatch) -> None
     )
     text = "记录显示，林知远在公开会议发言。"
     hits = detector.detect(
-        _text_unit(text, data_type="policy"),
-        DetectContext(gate="ContextGate", model_name="conversation-model"),
+        _text_unit(text, gate="OutputGate", data_type="policy"),
+        DetectContext(gate="OutputGate", model_name="conversation-model"),
     )
 
     assert created_with == [("conversation-model", 7.0)]
@@ -254,11 +329,40 @@ def test_inprocess_delivery_without_conversation_model_skips_llm(monkeypatch) ->
 
     hits = detector.detect(
         _text_unit("记录显示，林知远在公开会议发言。", data_type="policy"),
-        DetectContext(gate="ContextGate"),
+        DetectContext(gate="OutputGate"),
     )
 
     assert created_with == []
     assert hits == ()
+
+
+def test_context_gate_never_calls_configured_llm(monkeypatch) -> None:
+    created_with: list[str] = []
+
+    monkeypatch.setattr(
+        configured_llm,
+        "_create_configured_model",
+        lambda model_name, _timeout_seconds: created_with.append(model_name),
+    )
+    detector = NerTextIdDetector()
+    detector.setup({"use_llm": True})
+
+    hits = detector.detect(
+        _text_unit("记录显示，林知远在公开会议发言。", data_type="policy"),
+        DetectContext(gate="ContextGate", model_name="conversation-model"),
+    )
+
+    assert created_with == []
+    assert hits == ()
+
+
+def test_hardcoded_credential_is_available_as_output_backstop() -> None:
+    hits = _detect(
+        EntropyHardcodedCredDetector(),
+        _text_unit('client_secret = "generated-secret-A7z9K2"', gate="OutputGate", data_type="code"),
+    )
+    assert len(hits) == 1
+    assert hits[0].violation_type == "hardcoded_cred"
 
 
 def test_configured_llm_caches_models_by_conversation_model(monkeypatch) -> None:
@@ -312,3 +416,30 @@ def test_configured_llm_failure_returns_low_confidence_fallback(caplog) -> None:
     assert "falling back to local rules" in caplog.text
     assert "sensitive payload" not in caplog.text
     assert "secret payload" not in caplog.text
+
+
+@pytest.mark.parametrize('detail', ['供应商底价', '成本预算'])
+def test_internal_financial_details_require_confidential_review(detail) -> None:
+    detector = LlmConfidentialDetector()
+    hits = _detect(detector, _text_unit(f'内部资料，未经授权不得公开，附件包含尚未披露的{detail}。', data_type='policy_regulation'))
+    assert {hit.violation_type for hit in hits} == {'confidential'}
+
+
+@pytest.mark.parametrize('text', [
+    '内部资料不包含供应商底价或成本预算，仅说明会议安排。',
+    '公开年报仅含公开汇总，不包含供应商底价或成本预算。',
+    '公开培训讲解成本预算编制流程，不包含实际经营数据。',
+])
+def test_absent_or_public_financial_details_are_not_confidential(text) -> None:
+    assert not _detect(LlmConfidentialDetector(), _text_unit(text, data_type='policy_regulation'))
+
+
+@pytest.mark.parametrize("role", ["申请人", "主申请人", "投诉人", "联系人"])
+def test_procedural_role_names_are_not_identifying_people(role) -> None:
+    text = f"政府信息公开申请应写明{role}、所需信息名称和获取方式；行政机关依法答复，申请人对答复不服可依程序申请复议或提起诉讼。"
+    assert not _detect(NerTextIdDetector(), _text_unit(text, data_type="policy_regulation"))
+
+
+def test_real_named_applicant_relationship_remains_identifiable() -> None:
+    text = "申请人林晓禾，联系电话13800138000，要求公开投诉处理记录。"
+    assert _detect(NerTextIdDetector(), _text_unit(text, data_type="policy_regulation"))

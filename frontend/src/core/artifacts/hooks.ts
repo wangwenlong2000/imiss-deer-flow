@@ -4,7 +4,6 @@ import { useMemo } from "react";
 import { useThread } from "@/components/workspace/messages/context";
 
 import { loadArtifactContent, loadArtifactContentFromToolCall } from "./loader";
-
 import { listWorkspaceFiles } from "./workspace-files";
 
 export function useArtifactContent({

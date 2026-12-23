@@ -232,6 +232,83 @@ def detect_scenes(video_path: str, threshold: float) -> list[dict]:
     log(f"  Detected {len(scenes)} scene changes.")
     return scenes
 
+def detect_motion_peaks(video_path: str, duration: float, max_peaks: int = 8) -> list[dict]:
+    """Detect localized motion energy peaks for fixed-camera surveillance videos.
+
+    Standard ffmpeg scene detection (gt(scene, 0.3)) rarely triggers on static
+    CCTV backgrounds when an incident occupies a small portion of the frame.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ModuleNotFoundError:
+        return []
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return []
+    fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+    if fps <= 0:
+        cap.release()
+        return []
+    # Sample at most ~1 fps (or coarser for very long videos, capped at ~600 probes)
+    target_probes = min(600, max(10, int(duration)))
+    step_frames = max(1, int(round((duration * fps) / max(1, target_probes))))
+    prev_small = None
+    scores: list[tuple[float, float]] = []
+    frame_idx = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if frame_idx % step_frames == 0:
+            ts = frame_idx / fps
+            h, w = frame.shape[:2]
+            scale = 320.0 / max(1, w)
+            small = cv2.resize(frame, (max(16, int(w * scale)), max(16, int(h * scale))))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            if prev_small is not None:
+                diff = cv2.absdiff(gray, prev_small)
+                # Combine mean intensity diff + active pixel ratio for localized motion sensitivity
+                active_ratio = float((diff > 20).mean())
+                mean_diff = float(diff.mean())
+                energy = mean_diff * 0.5 + active_ratio * 100.0
+                scores.append((ts, energy))
+            prev_small = gray
+        frame_idx += 1
+    cap.release()
+    if len(scores) < 3:
+        return []
+    vals = [s for _, s in scores]
+    mean_v = sum(vals) / len(vals)
+    var_v = sum((v - mean_v) ** 2 for v in vals) / len(vals)
+    std_v = var_v ** 0.5
+    thresh = max(mean_v + 1.2 * std_v, mean_v * 1.35, 1.5)
+    candidates = []
+    for i in range(len(scores)):
+        ts, val = scores[i]
+        left = scores[i - 1][1] if i > 0 else -1.0
+        right = scores[i + 1][1] if i + 1 < len(scores) else -1.0
+        if val >= thresh and val >= left and val >= right:
+            candidates.append((ts, val))
+    # Sort by energy descending, keep well-separated peaks (>= 4s apart)
+    candidates.sort(key=lambda item: -item[1])
+    selected: list[dict] = []
+    min_sep = max(4.0, duration / max(max_peaks * 2, 1))
+    for ts, val in candidates:
+        if any(abs(ts - s["timestamp_seconds"]) < min_sep for s in selected):
+            continue
+        selected.append({
+            "timestamp_seconds": round(ts, 3),
+            "score": round(val, 3),
+            "source": "motion_peak",
+        })
+        if len(selected) >= max_peaks:
+            break
+    selected.sort(key=lambda item: item["timestamp_seconds"])
+    log(f"  Detected {len(selected)} motion peaks (threshold={thresh:.2f}).")
+    return selected
+
+
 
 # ---------------------------------------------------------------------------
 # Pass 1: Coarse Sweep
@@ -274,8 +351,8 @@ def extract_coarse_frames(
         # Use ffmpeg to extract frames for this chapter
         cmd = [
             "ffmpeg", "-y",
-            "-ss", str(ch_start),
             "-i", video_path,
+            "-ss", str(ch_start),
             "-t", str(ch_duration),
             "-vf", f"fps={fps}",
             "-qmin", "1", "-q:v", "2",
@@ -501,8 +578,8 @@ def extract_offset_frames(
 
         cmd = [
             "ffmpeg", "-y",
-            "-ss", str(ch_start),
             "-i", video_path,
+            "-ss", str(ch_start),
             "-t", str(ch_duration),
             "-vf", f"fps={coarse_fps}",
             "-qmin", "1", "-q:v", "2",
@@ -724,9 +801,18 @@ def main():
     passes_run = []
 
     try:
-        # --- Pass 0: Scene Detection ---
+        # --- Pass 0: Scene Detection + Static-Camera Motion Peaks ---
         scenes = detect_scenes(video_path, args.scene_threshold)
         passes_run.append("scene_detect")
+        if len(scenes) < 3:
+            motion_peaks = detect_motion_peaks(video_path, duration)
+            if motion_peaks:
+                existing_times = [s["timestamp_seconds"] for s in scenes]
+                for peak in motion_peaks:
+                    if not any(abs(peak["timestamp_seconds"] - t) < 2.0 for t in existing_times):
+                        scenes.append(peak)
+                scenes.sort(key=lambda s: s["timestamp_seconds"])
+                passes_run.append("motion_peaks")
 
         # --- Pass 1: Coarse Sweep ---
         coarse_frames, coarse_count = extract_coarse_frames(
@@ -770,6 +856,9 @@ def main():
         fail("EXTRACTION_FAILED", f"Extraction failed: {e}")
 
     elapsed = time.time() - start_time
+
+    if not all_frames:
+        fail("NO_FRAMES_EXTRACTED", "No frames were decoded; event review cannot proceed. Check FFmpeg extraction logs.")
 
     # --- Sort all frames by timestamp ---
     all_frames.sort(key=lambda f: f["timestamp_ms"])

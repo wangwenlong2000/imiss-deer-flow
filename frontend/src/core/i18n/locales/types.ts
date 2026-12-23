@@ -33,6 +33,10 @@ export interface Translations {
     custom: string;
     notAvailableInDemoMode: string;
     loading: string;
+    taskQueued: string;
+    taskRunning: string;
+    taskWaiting: string;
+    taskFailed: string;
     version: string;
     lastUpdated: string;
     code: string;
@@ -115,6 +119,7 @@ export interface Translations {
     demoChats: string;
     agents: string;
     dataCenter: string;
+    compliance: string;
   };
 
   // Agents
@@ -149,6 +154,7 @@ export interface Translations {
     workspace: string;
     chats: string;
     dataCenter: string;
+    compliance: string;
   };
 
   // Workspace
@@ -268,6 +274,8 @@ export interface Translations {
     showDetails: string;
     hideDetails: string;
     violationTypesLabel: string;
+    rawDetectionLabel: string;
+    downgradedDetectionLabel: string;
     actionsLabel: string;
     basisLabel: string;
     auditRefLabel: string;

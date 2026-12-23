@@ -9,10 +9,9 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
+import { useWorkspaceFiles } from "@/core/artifacts/hooks";
 import { env } from "@/env";
 import { cn } from "@/lib/utils";
-
-import { useWorkspaceFiles } from "@/core/artifacts/hooks";
 
 import {
   ArtifactFileDetail,

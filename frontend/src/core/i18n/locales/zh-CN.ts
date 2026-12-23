@@ -35,6 +35,10 @@ export const zhCN: Translations = {
     custom: "自定义",
     notAvailableInDemoMode: "在演示模式下不可用",
     loading: "加载中...",
+    taskQueued: "排队中，轮到后将自动开始处理…",
+    taskRunning: "正在处理你的问题…",
+    taskWaiting: "正在等待任务响应…",
+    taskFailed: "任务未能完成，请稍后重试。",
     version: "版本",
     lastUpdated: "最后更新",
     code: "代码",
@@ -155,6 +159,7 @@ export const zhCN: Translations = {
     demoChats: "演示对话",
     agents: "智能体",
     dataCenter: "数据中心",
+    compliance: "合规检测",
   },
 
   // Agents
@@ -191,6 +196,7 @@ export const zhCN: Translations = {
     workspace: "工作区",
     chats: "对话",
     dataCenter: "数据中心",
+    compliance: "合规检测",
   },
 
   // Workspace
@@ -308,6 +314,8 @@ export const zhCN: Translations = {
     showDetails: "查看处置详情",
     hideDetails: "收起",
     violationTypesLabel: "风险类型",
+    rawDetectionLabel: "原始检测",
+    downgradedDetectionLabel: "降级命中",
     actionsLabel: "处置动作",
     basisLabel: "合规依据",
     auditRefLabel: "审计编号",

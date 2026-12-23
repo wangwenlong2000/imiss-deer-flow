@@ -1,6 +1,6 @@
 "use client";
 
-import { BotIcon, DatabaseIcon, MessagesSquare } from "lucide-react";
+import { BotIcon, DatabaseIcon, MessagesSquare, ShieldCheckIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
@@ -48,6 +48,20 @@ export function WorkspaceNavChatList() {
             >
               <DatabaseIcon />
               <span>{t.sidebar.dataCenter}</span>
+            </Link>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+        <SidebarMenuItem>
+          <SidebarMenuButton
+            isActive={pathname.startsWith("/workspace/compliance")}
+            asChild
+          >
+            <Link
+              className="text-muted-foreground"
+              href="/workspace/compliance"
+            >
+              <ShieldCheckIcon />
+              <span>{t.sidebar.compliance}</span>
             </Link>
           </SidebarMenuButton>
         </SidebarMenuItem>

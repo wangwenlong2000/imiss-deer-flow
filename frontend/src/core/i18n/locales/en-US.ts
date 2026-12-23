@@ -35,6 +35,10 @@ export const enUS: Translations = {
     custom: "Custom",
     notAvailableInDemoMode: "Not available in demo mode",
     loading: "Loading...",
+    taskQueued: "Queued. Processing will start automatically…",
+    taskRunning: "Processing your request…",
+    taskWaiting: "Waiting for the task to respond…",
+    taskFailed: "The task could not be completed. Please try again later.",
     version: "Version",
     lastUpdated: "Last updated",
     code: "Code",
@@ -161,6 +165,7 @@ export const enUS: Translations = {
     demoChats: "Demo chats",
     agents: "Agents",
     dataCenter: "Data center",
+    compliance: "Compliance QA",
   },
 
   // Agents
@@ -202,6 +207,7 @@ export const enUS: Translations = {
     workspace: "Workspace",
     chats: "Chats",
     dataCenter: "Data center",
+    compliance: "Compliance QA",
   },
 
   // Workspace
@@ -324,6 +330,8 @@ export const enUS: Translations = {
     showDetails: "View disposition details",
     hideDetails: "Hide",
     violationTypesLabel: "Risk type",
+    rawDetectionLabel: "Raw detection",
+    downgradedDetectionLabel: "Downgraded finding",
     actionsLabel: "Disposition",
     basisLabel: "Compliance basis",
     auditRefLabel: "Audit reference",

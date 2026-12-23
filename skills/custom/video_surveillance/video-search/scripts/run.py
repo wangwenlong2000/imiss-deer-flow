@@ -24,7 +24,7 @@ SKILL = "video-search"
 VERSION = "1.2.0"
 DEFAULT_INDEX = "citybrain-video-library"
 DEFAULT_STREETMODEL_VECTOR_FIELD = "video_vector-Qwen3-VL-Embedding-2B_urban_governance"
-DEFAULT_STREETMODEL_BASE_URL = "http://219.245.185.245:3130"
+DEFAULT_STREETMODEL_BASE_URL = "http://127.0.0.1:3130"
 DEFAULT_STREETMODEL_MODEL = "Qwen3-VL-Embedding-2B"
 DEFAULT_STREETMODEL_DIMS = 2048
 DEFAULT_STREETMODEL_BATCH_SIZE = 1
@@ -576,7 +576,7 @@ class StreetModelEmbedder:
         data = self.request("POST", "/embed", payload)
         shape = data.get("shape")
         embeddings = data.get("embeddings")
-        if shape != [1, self.dims] or not isinstance(embeddings, list) or not embeddings:
+        if (shape is not None and shape != [1, self.dims]) or not isinstance(embeddings, list) or not embeddings:
             raise EmbeddingError(
                 "STREETMODEL_INVALID_RESPONSE",
                 f"StreetModel returned an invalid embedding shape: {shape}",
@@ -598,6 +598,17 @@ class StreetModelEmbedder:
 
     def encode_image(self, image_uri: str) -> list[float]:
         return self.encode_item({"type": "image", "uri": image_uri}, self.image_instruction)
+
+    def encode_image_bytes(self, image_bytes: bytes, media_type: str = "image/jpeg") -> list[float]:
+        return self.encode_item(
+            {
+                "type": "image_base64",
+                "data": base64.b64encode(image_bytes).decode("ascii"),
+                "encoding": "base64",
+                "media_type": media_type,
+            },
+            self.image_instruction,
+        )
 
 
 StreetModelTextEmbedder = StreetModelEmbedder
@@ -788,6 +799,27 @@ def vector_search_body(
                 },
             }
         },
+    }
+
+
+def knn_vector_search_body(
+    vector: list[float],
+    vector_field: str,
+    filters: list[dict[str, Any]],
+    top_k: int,
+) -> dict[str, Any]:
+    knn_clause: dict[str, Any] = {
+        "field": vector_field,
+        "query_vector": vector,
+        "k": top_k,
+        "num_candidates": max(top_k * 5, 50),
+    }
+    if filters:
+        knn_clause["filter"] = filters
+    return {
+        "size": top_k,
+        "_source": {"excludes": source_excludes(vector_field)},
+        "knn": knn_clause,
     }
 
 
@@ -990,12 +1022,6 @@ def main() -> int:
             )
         try:
             street_cfg = streetmodel_config(args, config)
-            model_image_uri, copied_image_path = materialize_image_uri(
-                args.image_uri,
-                street_cfg["image_deerflow_path_prefix"],
-                street_cfg["image_streetmodel_path_prefix"],
-                args.copy_image_to_shared,
-            )
             embedder = StreetModelEmbedder(
                 base_url=street_cfg["base_url"],
                 model=street_cfg["model_name"],
@@ -1005,13 +1031,38 @@ def main() -> int:
                 text_instruction=street_cfg["text_instruction"],
                 image_instruction=street_cfg["image_instruction"],
             )
-            vector = embedder.encode_image(model_image_uri)
+            if is_remote_image_uri(args.image_uri):
+                vector = embedder.encode_image(args.image_uri)
+                image_details = {
+                    "source_uri": args.image_uri,
+                    "embedding_uri": args.image_uri,
+                    "transport": "remote_uri",
+                }
+            else:
+                local_img = Path(str(args.image_uri).removeprefix("file://")).expanduser()
+                if not local_img.exists() or not local_img.is_file():
+                    raise EmbeddingError(
+                        "IMAGE_SOURCE_NOT_FOUND",
+                        f"Query image was not found: {local_img}",
+                        False,
+                        {"image_uri": str(local_img)},
+                    )
+                if local_img.suffix.lower() not in IMAGE_EXTENSIONS:
+                    raise EmbeddingError(
+                        "UNSUPPORTED_IMAGE_FORMAT",
+                        f"Unsupported query image format: {local_img.suffix or 'unknown'}",
+                        False,
+                        {"supported_extensions": sorted(IMAGE_EXTENSIONS)},
+                    )
+                import mimetypes
+                media_type = mimetypes.guess_type(str(local_img))[0] or "image/jpeg"
+                vector = embedder.encode_image_bytes(local_img.read_bytes(), media_type=media_type)
+                image_details = {
+                    "source_uri": str(local_img),
+                    "transport": "image_base64",
+                    "media_type": media_type,
+                }
             query_embedding = embedding_metadata(street_cfg, vector, "image")
-            image_details = {
-                "source_uri": args.image_uri,
-                "embedding_uri": model_image_uri,
-                "copied_path": copied_image_path,
-            }
         except EmbeddingError as exc:
             return emit(failed(exc.code, exc.message, exc.retryable, exc.detail), args.output)
     elif vector is None:
@@ -1197,7 +1248,13 @@ def main() -> int:
         else build_filter_query(filters)
     )
     try:
-        vector_payload = es.search(args.index, vector_search_body(vector, scoring_field, vector_base_query, args.top_k))
+        if search_mode != "hybrid":
+            try:
+                vector_payload = es.search(args.index, knn_vector_search_body(vector, scoring_field, filters, args.top_k))
+            except EsError:
+                vector_payload = es.search(args.index, vector_search_body(vector, scoring_field, vector_base_query, args.top_k))
+        else:
+            vector_payload = es.search(args.index, vector_search_body(vector, scoring_field, vector_base_query, args.top_k))
     except EsError as exc:
         if search_mode != "dual":
             return emit(failed(exc.code, exc.message, exc.retryable, exc.detail), args.output)

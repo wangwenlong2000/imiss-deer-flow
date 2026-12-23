@@ -1,0 +1,11 @@
+# Core inference dependencies (preinstalled in patch-netvlad-demo/.venv)
+# HTTP server uses Python standard library (http.server.ThreadingHTTPServer)
+# so no extra web framework installation is required.
+numpy>=1.24
+opencv-python-headless>=4.8
+Pillow>=10.0
+scipy>=1.10
+matplotlib>=3.7
+faiss-cpu>=1.7
+torch>=2.0
+torchvision>=0.15

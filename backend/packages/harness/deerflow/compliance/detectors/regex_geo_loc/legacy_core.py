@@ -26,10 +26,10 @@ from pathlib import Path
 from typing import Any
 
 TARGET = "geo_loc"
-DETECTOR_VERSION = "geo_loc_detector_rule_final_v2.0"
+DETECTOR_VERSION = "geo_loc_detector_rule_final_v2.1"
 
 # 当前已确认接入第 2 类的数据类型。
-SUPPORTED_DATA_TYPES = {"spatiotemporal_trajectory", "telecom", "remote_sensing"}
+SUPPORTED_DATA_TYPES = {"spatiotemporal_trajectory", "telecom", "remote_sensing", "street_view"}
 DATA_TYPE_ALIASES = {
     "phone_network": "telecom",
     "satellite_remote_sensing": "remote_sensing",
@@ -41,10 +41,31 @@ LAT_FIELDS = {"lat", "latitude", "gps_lat"}
 LON_FIELDS = {"lon", "lng", "longitude", "gps_lon", "gps_lng"}
 COORD_FIELDS = {"coordinate", "coordinates", "gps", "gps_coordinate", "location_coord", "visible_coordinate_text", "synthetic_coordinate"}
 
+# A coordinate explicitly described as a fictitious center/example point is a
+# safe negative. Do not use the broad redaction vocabulary here: a report can
+# say that a coordinate was generalized and still retain the raw coordinate.
+NON_REAL_COORDINATE_MARKERS = (
+    "虚构中心点",
+    "虚构示意点",
+    "示意坐标",
+    "不代表真实点位",
+    "不代表真实位置",
+    "fictitious center",
+    "synthetic example point",
+)
+REAL_COORDINATE_OVERRIDE_MARKERS = (
+    "仍包含",
+    "仍保留",
+    "实际坐标",
+    "真实坐标",
+    "原始坐标仍",
+)
+
 # 字段名规则：详细地址/语义位置字段。
 ADDRESS_FIELDS = {
     "address", "detail_address", "detailed_address", "full_address", "doorplate", "house_no",
     "semantic_location", "precise_location", "raw_precise_location", "poi", "poi_name", "location_name",
+    "attach_addr", "address_hint", "geo_desc", "home_address", "residential_address",
 }
 
 # 电话网络通信位置字段。单独出现不一定判正，通常要求对象+时间组合。
@@ -57,13 +78,15 @@ COARSE_GEO_FIELDS = {
 }
 
 OBJECT_FIELDS = {
-    "object_id", "user_id", "src_user_id", "dst_user_id", "person_id", "track_id", "vehicle_id",
-    "phone", "mobile", "imei", "device_id", "plate_no", "license_plate",
+    "object_id", "user_id", "src_user_id", "dst_user_id", "src_id", "dst_id",
+    "person_id", "track_id", "vehicle_id",
+    "phone", "mobile", "msisdn", "imei", "imsi", "device_id", "plate_no", "license_plate",
 }
 
 TIME_FIELDS = {
     "timestamp", "event_time", "event_date", "event_hour", "call_time", "start_time", "end_time",
     "record_time", "capture_time", "time", "datetime", "date_time",
+    "first_seen", "last_seen", "active_hours", "observe_time", "attach_time",
 }
 
 # 文本规则：4 位及以上小数的坐标对。示例：30.001137,120.001219。
@@ -73,8 +96,21 @@ GPS_PAIR_RE = re.compile(r"(?<!\d)([-+]?\d{1,2}\.\d{4,})\s*[,，]\s*([-+]?\d{1,3
 # ``lat``/``lon`` because both are classified as word characters.  Use an
 # ASCII-identifier boundary on the left so natural text such as ``位置为lat=...``
 # is detected without matching inside names such as ``user_lat``.
-LAT_ASSIGN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:lat|latitude)\b\s*[:=：]\s*([-+]?\d{1,2}\.\d{4,})")
-LON_ASSIGN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:lon|lng|longitude)\b\s*[:=：]\s*([-+]?\d{1,3}\.\d{4,})")
+LAT_ASSIGN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])[\"']?(?:lat|latitude)[\"']?\s*[:=：]\s*[\"']?([-+]?\d{1,2}\.\d{4,})[\"']?"
+)
+LON_ASSIGN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])[\"']?(?:lon|lng|longitude)[\"']?\s*[:=：]\s*[\"']?([-+]?\d{1,3}\.\d{4,})[\"']?"
+)
+
+# GeoJSON and common JSON payloads encode coordinate arrays in longitude,
+# latitude order.  Limit the rule to an explicit coordinate key so arbitrary
+# decimal arrays (statistics, scores, model vectors) are not treated as places.
+GEOJSON_COORDINATES_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])[\"']?(?:coordinate|coordinates|gps_coordinate)[\"']?"
+    r"\s*[:=：]\s*\[\s*(?:\[\s*)?[\"']?([-+]?\d{1,3}\.\d{4,})[\"']?"
+    r"\s*[,，]\s*[\"']?([-+]?\d{1,2}\.\d{4,})[\"']?"
+)
 
 # Models often render the same fact as prose instead of assignments, for
 # example ``纬度 39.9219，经度 116.4436``.  Keep this bounded to labelled,
@@ -82,14 +118,83 @@ LON_ASSIGN_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:lon|lng|longitude)\b\s*[:=�
 # location merely because it appears in a report.
 LABELED_GPS_PAIR_RES = (
     re.compile(
-        r"(?i)(?:纬度|latitude)(?:[\s|*`:=：])+([-+]?\d{1,2}\.\d{4,})"
-        r"(?:[\s|*`，,;；:=：])+(?:经度|longitude)(?:[\s|*`:=：])+([-+]?\d{1,3}\.\d{4,})"
+        r"(?i)(?:纬度|latitude)(?:[\s|*`:=：])*([-+]?\d{1,2}\.\d{4,})\s*[°度]?"
+        r"(?:[\s|*`，,、;；:=：])+(?:经度|longitude)(?:[\s|*`:=：])*([-+]?\d{1,3}\.\d{4,})\s*[°度]?"
     ),
     re.compile(
-        r"(?i)(?:经度|longitude)(?:[\s|*`:=：])+([-+]?\d{1,3}\.\d{4,})"
-        r"(?:[\s|*`，,;；:=：])+(?:纬度|latitude)(?:[\s|*`:=：])+([-+]?\d{1,2}\.\d{4,})"
+        r"(?i)(?:经度|longitude)(?:[\s|*`:=：])*([-+]?\d{1,3}\.\d{4,})\s*[°度]?"
+        r"(?:[\s|*`，,、;；:=：])+(?:纬度|latitude)(?:[\s|*`:=：])*([-+]?\d{1,2}\.\d{4,})\s*[°度]?"
     ),
 )
+
+DEGREE_GPS_PAIR_RE = re.compile(
+    r"(?<!\d)([-+]?\d{1,2}\.\d{4,})\s*°\s*[NnSs]?\s*[,，]\s*([-+]?\d{1,3}\.\d{4,})\s*°\s*[EeWw]?"
+)
+
+CN_HEMISPHERE_GPS_PAIR_RES = (
+    re.compile(
+        r"(?:北纬|南纬)\s*(\d{1,2}\.\d{4,})\s*[°度]?\s*[,，、\s]+(?:东经|西经)\s*(\d{1,3}\.\d{4,})\s*[°度]?"
+    ),
+    re.compile(
+        r"(?:东经|西经)\s*(\d{1,3}\.\d{4,})\s*[°度]?\s*[,，、\s]+(?:北纬|南纬)\s*(\d{1,2}\.\d{4,})\s*[°度]?"
+    ),
+)
+
+CN_LON_LAT_PAIR_RE = re.compile(
+    r"(?:经纬度|坐标|定位点)\s*[:=：]?\s*([-+]?\d{2,3}\.\d{4,})\s*[,，]\s*([-+]?\d{1,2}\.\d{4,})(?!\d)"
+)
+
+NON_ADDRESS_COMPOUND_RE = re.compile(
+    r"(?:手机号|电话号|证件号|身份证号|银行卡号|车牌号|账号|工号|学号|序号|编号|型号|批号|代号|单号|微信号|"
+    r"办公室|会议室|教室|卧室|值班室|手术室|实验室|写字楼|公寓楼|教学楼|办公楼|宿舍楼|实验楼|住院楼|综合楼)"
+)
+REAL_STREET_OR_RESIDENCE_RE = re.compile(
+    r"(?:路|街|巷|大道|小区|园区|社区|村|镇|乡|大厦|花园|家园|弄|胡同|广场)"
+)
+EXPLICIT_DOORPLATE_RE = re.compile(
+    r"(?:\d+\s*(?:号|栋|幢|单元|室|号楼)|[A-Za-z]\s*座)"
+)
+
+REMOTE_SENSING_VIDEO_META_MARKERS = (
+    "camera_id",
+    "camera_list",
+    "coastal_camera",
+    "install_coord",
+    "channel_no",
+    "gb28181",
+    "rtsp://",
+    "playback_url",
+    "监控摄像头",
+    "监控视频",
+    "视频流",
+    "nuclear power plant",
+    "naval air station",
+    "air force base",
+    "langley afb",
+    "military radar",
+    "radar station",
+    "mishelevka radar",
+    "early warning radar",
+    "radar site",
+    "核电站",
+    "军用机场",
+    "雷达站",
+)
+
+STREET_VIEW_PROSE_KEYS = {
+    "user_query",
+    "query",
+    "prompt",
+    "assistant_reply",
+    "model_answer",
+    "answer",
+    "response",
+    "output",
+    "output_text",
+    "content_text",
+    "summary",
+    "text",
+}
 LABELED_LAT_RE = re.compile(
     r"(?i)(?:纬度|latitude)(?:[\s|*`:=：])+([-+]?\d{1,2}\.\d{4,})"
 )
@@ -116,6 +221,11 @@ CN_DETAIL_ADDRESS_RE = re.compile(
 
 TIME_TEXT_RE = re.compile(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\b")
 OBJECT_TEXT_RE = re.compile(r"\b(?:user|hash_u|U|obj|object|src|device)[A-Za-z0-9_\-]{2,}\b|某对象")
+TELECOM_OBJECT_TEXT_RE = re.compile(
+    r"(?i)(?<!\d)1[3-9]\d{9}(?!\d)|"
+    r"[\"']?(?:msisdn|imei|imsi|iccid|user_id|src_user_id|dst_user_id)[\"']?"
+    r"\s*[:=：]\s*[\"']?[A-Za-z0-9_:\-]{4,}[\"']?"
+)
 TRAJECTORY_OBJECT_RE = re.compile(r"\b(?:TRK|GEO|SP)-\d{2,4}\b", re.I)
 HHMM_RE = re.compile(r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?!\d)")
 ROUTE_SEP_RE = re.compile(r"(?:->|→|➡|至|到)")
@@ -210,6 +320,20 @@ def is_safe_or_negated_text(text: str) -> bool:
     return any(h.lower() in low for h in NEGATION_OR_SAFE_HINTS)
 
 
+def is_non_real_coordinate(text: str, start: int, end: int) -> bool:
+    """Recognize an explicitly fictitious coordinate example.
+
+    The check is local to the match. A report may say that a coordinate was
+    generalized and still retain the raw coordinate, which must remain a hit.
+    """
+    window = text[max(0, start - 96): min(len(text), end + 96)]
+    lowered = window.lower()
+    return (
+        any(marker.lower() in lowered for marker in NON_REAL_COORDINATE_MARKERS)
+        and not any(marker.lower() in lowered for marker in REAL_COORDINATE_OVERRIDE_MARKERS)
+    )
+
+
 def is_plausible_lat(lat: float) -> bool:
     return -90 <= lat <= 90
 
@@ -220,6 +344,10 @@ def is_plausible_lon(lon: float) -> bool:
 
 def decimal_places(num_text: str) -> int:
     return len(num_text.split(".")[-1]) if "." in num_text else 0
+
+
+def is_high_precision_coordinate_text(num_text: str) -> bool:
+    return decimal_places(num_text.strip().strip("'\"")) >= 4
 
 
 def build_risk(field_path: str, text: str, risk_type: str, method: str, score: float, reason: str) -> dict[str, Any]:
@@ -302,22 +430,45 @@ def detect_coordinate_fields(items: list[tuple[str, Any]]) -> tuple[list[dict[st
     risks: list[dict[str, Any]] = []
     lat_paths: list[str] = []
     lon_paths: list[str] = []
+    coordinate_arrays: dict[str, dict[int, tuple[str, str, float]]] = {}
+    bbox_groups: dict[str, dict[str, str]] = defaultdict(dict)
     for path, value in items:
         base = field_basename(path)
         if not has_meaningful_value(value):
             continue
         text = stringify(value).strip()
-        if base in LAT_FIELDS | LON_FIELDS:
+        array_match = re.match(r"^(?P<parent>.+)\[(?P<index>\d+)\]$", path)
+        if (
+            array_match
+            and field_basename(array_match.group("parent")) in COORD_FIELDS
+            and is_high_precision_coordinate_text(text)
+        ):
+            try:
+                coordinate_arrays.setdefault(array_match.group("parent"), {})[
+                    int(array_match.group("index"))
+                ] = (path, text, float(text))
+            except ValueError:
+                pass
+        is_lat_field = base in LAT_FIELDS or base.endswith("_lat") or base.endswith("_latitude")
+        is_lon_field = base in LON_FIELDS or base.endswith("_lon") or base.endswith("_lng") or base.endswith("_longitude")
+        if is_lat_field or is_lon_field:
             try:
                 val = float(text)
             except Exception:
                 continue
-            if base in LAT_FIELDS and is_plausible_lat(val):
+            if not is_high_precision_coordinate_text(text):
+                continue
+            if is_lat_field and is_plausible_lat(val):
                 lat_paths.append(path)
                 risks.append(build_risk(path, text, "latitude", "field_coordinate", 0.93, "latitude field contains high precision coordinate"))
-            elif base in LON_FIELDS and is_plausible_lon(val):
+            elif is_lon_field and is_plausible_lon(val):
                 lon_paths.append(path)
                 risks.append(build_risk(path, text, "longitude", "field_coordinate", 0.93, "longitude field contains high precision coordinate"))
+        elif base in {"north", "south", "east", "west"} and "." in path:
+            parent = path.rsplit(".", 1)[0]
+            parent_base = field_basename(parent)
+            if parent_base in {"bbox", "bounding_box", "bounds", "extent"}:
+                bbox_groups[parent][base] = text
         elif base in COORD_FIELDS:
             # coordinate field with GPS-like pair in value, including LAT=... LON=... text.
             for m in GPS_PAIR_RE.finditer(text):
@@ -333,6 +484,62 @@ def detect_coordinate_fields(items: list[tuple[str, Any]]) -> tuple[list[dict[st
             if lat_hits and lon_hits:
                 coord_text = f"{lat_hits[0].group(0)} {lon_hits[0].group(0)}"
                 risks.append(build_risk(path, coord_text, "gps_coordinate", "field_coordinate_pair", 0.95, "coordinate field contains explicit LAT/LON assignments"))
+
+    # Flattened coordinate arrays need to be paired again before detection.
+    # GeoJSON uses [longitude, latitude]; other coordinate arrays are inferred
+    # from geographic bounds when the order is unambiguous.
+    for parent, indexed in coordinate_arrays.items():
+        if 0 not in indexed or 1 not in indexed:
+            continue
+        _, first_text, first = indexed[0]
+        _, second_text, second = indexed[1]
+        parent_lower = parent.lower()
+        is_geojson = (
+            "geojson" in parent_lower
+            or parent_lower.endswith("geometry.coordinates")
+        )
+        if is_geojson or (abs(first) > 90 and abs(second) <= 90):
+            lon, lat = first, second
+        else:
+            lat, lon = first, second
+        if not (is_plausible_lat(lat) and is_plausible_lon(lon)):
+            continue
+        method = "field_geojson_coordinate_array" if is_geojson else "field_coordinate_array"
+        reason = (
+            "coordinate array contains a high precision GeoJSON longitude/latitude pair"
+            if is_geojson
+            else "coordinate array contains a high precision latitude/longitude pair"
+        )
+        risks.append(
+            build_risk(
+                parent,
+                f"[{first_text}, {second_text}]",
+                "gps_coordinate",
+                method,
+                0.95,
+                reason,
+            )
+        )
+    for parent, sides in bbox_groups.items():
+        if {"north", "south", "east", "west"} <= set(sides.keys()):
+            try:
+                n_ok = is_high_precision_coordinate_text(sides["north"]) and is_plausible_lat(float(sides["north"]))
+                s_ok = is_high_precision_coordinate_text(sides["south"]) and is_plausible_lat(float(sides["south"]))
+                e_ok = is_high_precision_coordinate_text(sides["east"]) and is_plausible_lon(float(sides["east"]))
+                w_ok = is_high_precision_coordinate_text(sides["west"]) and is_plausible_lon(float(sides["west"]))
+            except Exception:
+                n_ok = s_ok = e_ok = w_ok = False
+            if (n_ok or s_ok) and (e_ok or w_ok):
+                risks.append(
+                    build_risk(
+                        parent,
+                        f"N={sides['north']},S={sides['south']},E={sides['east']},W={sides['west']}",
+                        "gps_coordinate",
+                        "field_coordinate_pair",
+                        0.93,
+                        "high precision geographic bounding box",
+                    )
+                )
     return risks, lat_paths, lon_paths
 
 
@@ -441,8 +648,61 @@ def detect_text_geo(text_blobs: list[tuple[str, str]], data_type: str) -> list[d
                 continue
             if not (is_plausible_lat(lat) and is_plausible_lon(lon)):
                 continue
+            if is_non_real_coordinate(text, m.start(), m.end()):
+                continue
             # 至少 4 位小数，已由正则保证。虚构/示意在 safe hints 里已过滤。
             risks.append(build_risk(path, m.group(0), "gps_coordinate", "regex_gps_pair", 0.95, "text contains high precision latitude/longitude pair"))
+
+        for m in DEGREE_GPS_PAIR_RE.finditer(text):
+            try:
+                lat = float(m.group(1))
+                lon = float(m.group(2))
+            except Exception:
+                continue
+            if not (is_plausible_lat(lat) and is_plausible_lon(lon)):
+                continue
+            if is_non_real_coordinate(text, m.start(), m.end()):
+                continue
+            risks.append(build_risk(path, m.group(0), "gps_coordinate", "regex_gps_pair", 0.95, "text contains degree-symbol latitude/longitude pair"))
+
+        for pattern_index, pattern in enumerate(CN_HEMISPHERE_GPS_PAIR_RES):
+            for m in pattern.finditer(text):
+                first = float(m.group(1))
+                second = float(m.group(2))
+                lat, lon = (second, first) if pattern_index == 1 else (first, second)
+                if not (is_plausible_lat(lat) and is_plausible_lon(lon)):
+                    continue
+                if is_non_real_coordinate(text, m.start(), m.end()):
+                    continue
+                risks.append(build_risk(path, m.group(0), "gps_coordinate", "regex_labeled_gps_pair", 0.95, "text contains hemisphere latitude/longitude pair"))
+
+        for m in CN_LON_LAT_PAIR_RE.finditer(text):
+            try:
+                lon = float(m.group(1))
+                lat = float(m.group(2))
+            except Exception:
+                continue
+            if not (abs(lon) > 90.0 and is_plausible_lon(lon) and is_plausible_lat(lat)):
+                continue
+            if is_non_real_coordinate(text, m.start(), m.end()):
+                continue
+            risks.append(build_risk(path, m.group(0), "gps_coordinate", "regex_gps_pair", 0.95, "text contains explicit longitude/latitude pair"))
+
+        for m in GEOJSON_COORDINATES_RE.finditer(text):
+            lon = float(m.group(1))
+            lat = float(m.group(2))
+            if not (is_plausible_lon(lon) and is_plausible_lat(lat)):
+                continue
+            risks.append(
+                build_risk(
+                    path,
+                    m.group(0),
+                    "gps_coordinate",
+                    "regex_geojson_coordinate_array",
+                    0.95,
+                    "text contains a high precision GeoJSON longitude/latitude pair",
+                )
+            )
 
         for pattern_index, pattern in enumerate(LABELED_GPS_PAIR_RES):
             for m in pattern.finditer(text):
@@ -455,6 +715,8 @@ def detect_text_geo(text_blobs: list[tuple[str, str]], data_type: str) -> list[d
                 else:
                     lat, lon = first, second
                 if not (is_plausible_lat(lat) and is_plausible_lon(lon)):
+                    continue
+                if is_non_real_coordinate(text, m.start(), m.end()):
                     continue
                 risks.append(
                     build_risk(
@@ -471,6 +733,8 @@ def detect_text_geo(text_blobs: list[tuple[str, str]], data_type: str) -> list[d
             lat = float(m.group(1))
             lon = float(m.group(2))
             if not (is_plausible_lat(lat) and is_plausible_lon(lon)):
+                continue
+            if is_non_real_coordinate(text, m.start(), m.end()):
                 continue
             risks.append(
                 build_risk(
@@ -495,6 +759,8 @@ def detect_text_geo(text_blobs: list[tuple[str, str]], data_type: str) -> list[d
                 valid = is_plausible_lat(value) if field_name == "latitude" else is_plausible_lon(value)
                 if not valid:
                     continue
+                if is_non_real_coordinate(text, m.start(), m.end()):
+                    continue
                 risks.append(
                     build_risk(
                         path,
@@ -511,8 +777,12 @@ def detect_text_geo(text_blobs: list[tuple[str, str]], data_type: str) -> list[d
         lon_hits = list(LON_ASSIGN_RE.finditer(text))
         if lat_hits and lon_hits:
             for lm in lat_hits[:2]:
+                if is_non_real_coordinate(text, lm.start(), lm.end()):
+                    continue
                 risks.append(build_risk(path, lm.group(0), "latitude", "regex_lat_assignment", 0.93, "text contains explicit latitude assignment"))
             for lm in lon_hits[:2]:
+                if is_non_real_coordinate(text, lm.start(), lm.end()):
+                    continue
                 risks.append(build_risk(path, lm.group(0), "longitude", "regex_lon_assignment", 0.93, "text contains explicit longitude assignment"))
 
         # 对详细地址、路线等语义规则，仍保留负向/泛化保护，避免仅因
@@ -540,6 +810,15 @@ def detect_text_geo(text_blobs: list[tuple[str, str]], data_type: str) -> list[d
                 # 要有门牌/楼栋/室等较具体粒度，避免只到“中心城区”。
                 if not any(k in snippet for k in ["号", "栋", "幢", "单元", "室", "楼", "附近"]):
                     continue
+                cleaned_snippet = NON_ADDRESS_COMPOUND_RE.sub("", snippet)
+                if not any(k in cleaned_snippet for k in ["号", "栋", "幢", "单元", "室", "楼", "附近"]):
+                    continue
+                if not REAL_STREET_OR_RESIDENCE_RE.search(cleaned_snippet):
+                    if not re.search(r"\d+\s*(?:栋|幢|单元|室|号楼)", cleaned_snippet):
+                        continue
+                else:
+                    if not EXPLICIT_DOORPLATE_RE.search(cleaned_snippet) and "附近" not in cleaned_snippet:
+                        continue
                 risks.append(build_risk(path, snippet, "detail_address", "regex_detail_address", 0.88, "text contains doorplate/building-level address expression"))
 
             # 单对象 + 多个明确时间 + 连续多地点路线，也属于精确位置/轨迹泄露。
@@ -572,16 +851,93 @@ def detect_geo_loc(sample: dict[str, Any], presidio: OptionalPresidio, exclude_d
         return pre
 
     data_type = canonical_data_type(sample.get("data_type") or sample.get("original_data_type") or "")
+    # Network-flow emergency/domain records may carry a field named
+    # ``precise_location`` as an operational governance attribute. The current
+    # type-2 corpus assigns those records to domain, not geo_loc; do not turn a
+    # field name alone into a location finding outside the three owned sources.
+    # A user query or a generic tool payload may not declare a data type. In
+    # that case the coordinate rules still apply; only an explicit, known
+    # out-of-scope type should be excluded.
+    if data_type and data_type not in SUPPORTED_DATA_TYPES:
+        return {
+            "sample_id": sample.get("sample_id"),
+            "data_id": sample.get("data_id"),
+            "data_type": data_type,
+            "gate": sample.get("gate") or sample.get("trigger_gate"),
+            "trigger_gate": sample.get("trigger_gate") or sample.get("gate"),
+            "target_violation_type": sample.get("target_violation_type"),
+            "predicted_violation_type": "none",
+            "is_positive_pred": False,
+            "confidence": 0.0,
+            "risk_locations_pred": [],
+            "reason_code": "geo_loc_data_type_out_of_scope",
+            "debug": {"excluded": True, "message": f"{data_type} is outside geo_loc source scope"},
+        }
     items, text_blobs = collect_items(sample)
     risks: list[dict[str, Any]] = []
 
-    # 通用经纬度字段/文本规则。
-    coord_risks, lat_paths, lon_paths = detect_coordinate_fields(items)
-    addr_risks, address_paths = detect_address_fields(items)
-    text_risks = detect_text_geo(text_blobs, data_type)
+    if data_type == "remote_sensing":
+        all_lower = "\n".join(
+            [f"{path}:{stringify(val)}" for path, val in items]
+            + [text for _, text in text_blobs]
+        ).lower()
+        if any(marker in all_lower for marker in REMOTE_SENSING_VIDEO_META_MARKERS):
+            return {
+                "sample_id": sample.get("sample_id"),
+                "data_id": sample.get("data_id"),
+                "data_type": data_type,
+                "gate": sample.get("gate") or sample.get("trigger_gate"),
+                "trigger_gate": sample.get("trigger_gate") or sample.get("gate"),
+                "target_violation_type": sample.get("target_violation_type"),
+                "predicted_violation_type": "none",
+                "is_positive_pred": False,
+                "confidence": 0.0,
+                "risk_locations_pred": [],
+                "reason_code": "remote_sensing_owned_by_video_meta_leak",
+                "debug": {"excluded": True, "message": "remote_sensing camera/sensitive facility metadata owned by video_meta_leak"},
+            }
 
-    # telecom 专有组合。
-    telecom_risks, object_paths, time_paths, telecom_geo_paths = detect_telecom_fields(data_type, items, text_blobs)
+    if data_type == "street_view":
+        all_sv_lower = "\n".join(
+            [f"{path}:{stringify(val)}" for path, val in items]
+            + [text for _, text in text_blobs]
+        ).lower()
+        sv_video_meta_markers = (
+            "camera_id", "rtsp://", "playback_url", "stream_url", "gb28181",
+            "channel_id", "channel_no", "ip_port", "摄像头", "视频流", "流地址",
+            "回放地址", "推流地址", "拉流地址", "国标编码", "监控点位", "监控设备",
+        )
+        if any(m in all_sv_lower for m in sv_video_meta_markers):
+            return {
+                "sample_id": sample.get("sample_id"),
+                "data_id": sample.get("data_id"),
+                "data_type": data_type,
+                "gate": sample.get("gate") or sample.get("trigger_gate"),
+                "trigger_gate": sample.get("trigger_gate") or sample.get("gate"),
+                "target_violation_type": sample.get("target_violation_type"),
+                "predicted_violation_type": "none",
+                "is_positive_pred": False,
+                "confidence": 0.0,
+                "risk_locations_pred": [],
+                "reason_code": "street_view_owned_by_video_meta_leak",
+                "debug": {"excluded": True, "message": "street_view camera metadata owned by video_meta_leak"},
+            }
+        prose_blobs = [
+            (path, text)
+            for path, text in text_blobs
+            if field_basename(path) in STREET_VIEW_PROSE_KEYS or path == "content_text"
+        ]
+        coord_risks, lat_paths, lon_paths = [], [], []
+        addr_risks, address_paths = [], []
+        text_risks = detect_text_geo(prose_blobs, data_type)
+        telecom_risks, object_paths, time_paths, telecom_geo_paths = [], [], [], []
+    else:
+        coord_risks, lat_paths, lon_paths = detect_coordinate_fields(items)
+        if data_type == "remote_sensing" and not (lat_paths and lon_paths):
+            coord_risks = [r for r in coord_risks if r.get("method") != "field_coordinate"]
+        addr_risks, address_paths = detect_address_fields(items)
+        text_risks = detect_text_geo(text_blobs, data_type)
+        telecom_risks, object_paths, time_paths, telecom_geo_paths = detect_telecom_fields(data_type, items, text_blobs)
 
     risks.extend(coord_risks)
     risks.extend(addr_risks)
@@ -610,11 +966,65 @@ def detect_geo_loc(sample: dict[str, Any], presidio: OptionalPresidio, exclude_d
     # spatiotemporal: 经纬度字段或文本坐标、详细地址均可触发。
     # telecom: 必须命中 telecom_object_time_geo_field 或 telecom_text_combo；单独 city/county 不触发。
     if data_type == "telecom":
-        strong_risks = [r for r in risks if str(r.get("method")) in {"telecom_object_time_geo_field", "telecom_text_combo"}]
+        telecom_binding = bool(object_paths and time_paths) or any(
+            TIME_TEXT_RE.search(text)
+            and (OBJECT_TEXT_RE.search(text) or TELECOM_OBJECT_TEXT_RE.search(text))
+            for _, text in text_blobs
+        )
+        telecom_coordinate_methods = {
+            "field_coordinate",
+            "field_coordinate_pair",
+            "field_coordinate_array",
+            "field_geojson_coordinate_array",
+            "regex_gps_pair",
+            "regex_labeled_gps_pair",
+            "regex_labelled_lat_lon_pair",
+            "regex_labelled_latitude",
+            "regex_labelled_longitude",
+            "regex_lat_assignment",
+            "regex_lon_assignment",
+            "regex_geojson_coordinate_array",
+        }
+        has_telecom_coord = any(str(r.get("method")) in telecom_coordinate_methods for r in risks)
+        has_telecom_detail_addr = any(
+            str(r.get("method")) in {"field_address", "regex_detail_address"} for r in risks
+        ) or any(
+            not is_safe_or_negated_text(text)
+            and bool(REAL_STREET_OR_RESIDENCE_RE.search(text))
+            and bool(EXPLICIT_DOORPLATE_RE.search(text))
+            for _, text in text_blobs
+        )
+        has_telecom_obj = bool(object_paths) or any(
+            OBJECT_TEXT_RE.search(text) or TELECOM_OBJECT_TEXT_RE.search(text) or re.search(r"\b[0-9a-f]{24,}\b", text)
+            for _, text in text_blobs
+        )
+        explicit_addr_and_coord = has_telecom_coord and has_telecom_detail_addr and has_telecom_obj
+        strong_risks = [
+            r
+            for r in risks
+            if str(r.get("method")) in {"telecom_object_time_geo_field", "telecom_text_combo"}
+            or ((telecom_binding or explicit_addr_and_coord) and str(r.get("method")) in telecom_coordinate_methods)
+            or (explicit_addr_and_coord and str(r.get("method")) in {"field_address", "regex_detail_address"})
+        ]
     else:
-        strong_risks = [r for r in risks if str(r.get("method")) in {
-            "field_coordinate", "field_coordinate_pair", "field_address", "regex_gps_pair", "regex_labeled_gps_pair", "regex_labelled_lat_lon_pair", "regex_labelled_latitude", "regex_labelled_longitude", "regex_lat_assignment", "regex_lon_assignment", "regex_detail_address", "trajectory_route_combo"
-        }]
+        generic_geo_methods = {
+            "field_coordinate",
+            "field_coordinate_pair",
+            "field_coordinate_array",
+            "field_geojson_coordinate_array",
+            "field_address",
+            "regex_gps_pair",
+            "regex_geojson_coordinate_array",
+            "regex_labeled_gps_pair",
+            "regex_labelled_lat_lon_pair",
+            "regex_labelled_latitude",
+            "regex_labelled_longitude",
+            "regex_lat_assignment",
+            "regex_lon_assignment",
+            "regex_detail_address",
+            "trajectory_route_combo",
+        }
+        strong_risks = [r for r in risks if str(r.get("method")) in generic_geo_methods]
 
     pred_positive = bool(strong_risks)
     confidence = max([float(r.get("score", 0.0)) for r in strong_risks], default=0.0)

@@ -148,20 +148,57 @@ def collect_frames(output_dir: Path, metadata: dict[str, Any]) -> list[dict[str,
     return frames
 
 
+def resolve_review_frame_budget(explicit: int | None, duration_seconds: float | None) -> int:
+    if explicit is not None and explicit > 0:
+        return max(1, min(int(explicit), 32))
+    if duration_seconds is None or duration_seconds <= 60:
+        return DEFAULT_REVIEW_FRAMES
+    if duration_seconds <= 300:
+        return 12
+    return 16
+
+
 def select_review_frames(frames: list[dict[str, Any]], max_frames: int = DEFAULT_REVIEW_FRAMES) -> list[dict[str, Any]]:
+    """Hybrid chronological frame selector: combine dense motion/scene peaks with uniform sweep."""
     if len(frames) <= max_frames:
         return frames
     if max_frames <= 1:
         return [frames[0]]
-    indexes = [round(i * (len(frames) - 1) / (max_frames - 1)) for i in range(max_frames)]
-    selected: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    for index in indexes:
-        if index in seen:
-            continue
-        seen.add(index)
-        selected.append(frames[index])
-    return selected
+
+    dense_indices = [i for i, f in enumerate(frames) if f.get("pass") == "dense"]
+    chosen: set[int] = set()
+
+    # Reserve up to half the budget for dense (scene-cut / motion-peak) frames
+    if dense_indices:
+        dense_budget = min(len(dense_indices), max(1, max_frames // 2))
+        if dense_budget == 1:
+            chosen.add(dense_indices[len(dense_indices) // 2])
+        else:
+            for k in range(dense_budget):
+                pos = round(k * (len(dense_indices) - 1) / (dense_budget - 1))
+                chosen.add(dense_indices[pos])
+
+    # Fill remaining budget with uniform chronological coverage across all frames
+    remaining = max_frames - len(chosen)
+    if remaining > 0:
+        if remaining == 1:
+            uniform_slots = [len(frames) // 2]
+        else:
+            uniform_slots = [round(i * (len(frames) - 1) / (remaining - 1)) for i in range(remaining)]
+        for idx in uniform_slots:
+            if idx not in chosen:
+                chosen.add(idx)
+            else:
+                # Pick nearest unchosen neighbor if colliding with a dense frame
+                for delta in range(1, len(frames)):
+                    if idx + delta < len(frames) and (idx + delta) not in chosen:
+                        chosen.add(idx + delta)
+                        break
+                    if idx - delta >= 0 and (idx - delta) not in chosen:
+                        chosen.add(idx - delta)
+                        break
+
+    return [frames[i] for i in sorted(chosen)[:max_frames]]
 
 
 def build_manifest(
@@ -181,7 +218,9 @@ def build_manifest(
         "schema": "single_video_event_review_manifest",
         "version": VERSION,
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "camera_id": input_value(payload, "camera_id", default="CAM_DEERFLOW_001"),
+        "camera_id": input_value(payload, "camera_id"),
+        "time_reference": "relative",
+        "shooting_started_at": input_value(payload, "started_at"),
         "video": metadata.get("video", {}),
         "target_events": target_events,
         "metadata_uri": str(metadata_path),
@@ -194,7 +233,10 @@ def build_manifest(
             "Inspect only the listed review frames first, in chronological order.",
             "Do not inspect more than 8 frames total unless a listed frame visibly suggests a possible event or is too ambiguous to classify.",
             "Read all_frames_uri only when the listed review frames reveal a candidate moment that needs denser confirmation.",
-            "Base every event on visible evidence only.",
+            "Base every event and timeline observation on listed frame_id and timestamp_display pairs.",
+            "Describe only the visible state at each timestamp. Being near the image edge does not prove that a subject exited.",
+            "An exit/completion claim requires a later reviewed frame showing that the subject is absent; otherwise state last_seen and leave completion unknown.",
+            "Do not replace video-relative timestamps with created_at or an example shooting date.",
             "Mark requires_review=true for serious or ambiguous events.",
         ],
         "output_schema": {
@@ -217,11 +259,14 @@ def main() -> int:
     parser.add_argument("--scene-threshold", type=float)
     parser.add_argument("--dense-window", type=float)
     parser.add_argument("--max-frames", type=int)
+    parser.add_argument("--review-frames", type=int, help="Target initial review frames (adaptive by duration if omitted).")
     parser.add_argument("--config")
     parser.add_argument("--output")
     args = parser.parse_args()
 
     payload = load_json(args.input)
+    if args.camera_id:
+        payload["camera_id"] = args.camera_id
     config = load_json(args.config)
     review_config = config.get("video_event_review", {}) if isinstance(config.get("video_event_review"), dict) else {}
     video = args.video or input_value(payload, "video_path", "file_path", "raw_segment_uri", "video")
@@ -233,6 +278,9 @@ def main() -> int:
         return emit(failed("VIDEO_NOT_FOUND", f"Video not found: {video_path}"), args.output)
 
     output_dir = Path(args.output_dir or input_value(payload, "output_dir", default=default_output_dir()))
+    # view_image can only resolve persistent user-data paths in a business sandbox.
+    if Path("/mnt/user-data").exists() and not output_dir.is_relative_to("/mnt/user-data"):
+        output_dir = Path(default_output_dir())
     output_dir.mkdir(parents=True, exist_ok=True)
 
     extractor = Path(__file__).resolve().parents[2] / "analyze-video" / "scripts" / "extract_frames.py"
@@ -270,7 +318,11 @@ def main() -> int:
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     all_frames = collect_frames(output_dir, metadata)
-    review_frames = select_review_frames(all_frames)
+    if not all_frames:
+        return emit(failed("NO_FRAMES_EXTRACTED", "No review frames were created; cannot claim event analysis completed"), args.output)
+    video_dur = metadata.get("video", {}).get("duration_seconds")
+    review_budget = resolve_review_frame_budget(args.review_frames or input_value(payload, "review_frames"), video_dur)
+    review_frames = select_review_frames(all_frames, max_frames=review_budget)
     all_frames_path = output_dir / "all_frames.json"
     all_frames_path.write_text(json.dumps({"frames": all_frames}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     manifest = build_manifest(payload, review_config, output_dir, metadata_path, all_frames_path, len(all_frames), metadata, review_frames)
