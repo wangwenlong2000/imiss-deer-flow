@@ -240,6 +240,7 @@ def _resolve_code_dir(repo_root: Path) -> Path:
         candidates.append(Path(env_code))
     candidates.extend([
         repo_root / ".runtime" / "patch_netvlad" / "patchnetvlad_repo",
+        repo_root / "services" / "patch_netvlad" / "vendor",
         repo_root.parent / "patch-netvlad-demo",
     ])
     for path in candidates:

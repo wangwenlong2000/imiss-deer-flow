@@ -157,8 +157,10 @@ datasets/compliance/*
 datasets/compliance/normalized/*
 !datasets/compliance/normalized/0624_supported_split/
 
-# Compliance model weights: 6.7-11.7 MB each, rebuilt via `make compliance-assets`
-models/compliance/
+# Compliance model weights: keep shipped 20pct offline models in Git; ignore local caches & large baselines
+models/compliance/*
+!models/compliance/ml_detector_v2_5000_20pct.json
+!models/compliance/linear_semantic_v2_20pct.npz
 outputs/compliance-eval/
 outputs/compliance-e2e/
 outputs/skill-tests/

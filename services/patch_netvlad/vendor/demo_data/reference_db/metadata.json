@@ -1,0 +1,106 @@
+[
+  {
+    "id": "ref_c098067901",
+    "filename": "ref_c098067901.jpg",
+    "place_name": "涵英楼",
+    "lat": null,
+    "lon": null,
+    "note": ""
+  },
+  {
+    "id": "gp_01",
+    "filename": "place_01_frame005_day_left.jpg",
+    "place_name": "Gardens Point 地点 #01 (Frame 005)",
+    "lat": -27.47702,
+    "lon": 153.02862,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_02",
+    "filename": "place_02_frame022_day_left.jpg",
+    "place_name": "Gardens Point 地点 #02 (Frame 022)",
+    "lat": -27.47684,
+    "lon": 153.02874,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_03",
+    "filename": "place_03_frame040_day_left.jpg",
+    "place_name": "Gardens Point 地点 #03 (Frame 040)",
+    "lat": -27.47666,
+    "lon": 153.02886,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_04",
+    "filename": "place_04_frame058_day_left.jpg",
+    "place_name": "Gardens Point 地点 #04 (Frame 058)",
+    "lat": -27.47648,
+    "lon": 153.02898,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_05",
+    "filename": "place_05_frame076_day_left.jpg",
+    "place_name": "Gardens Point 地点 #05 (Frame 076)",
+    "lat": -27.4763,
+    "lon": 153.0291,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_06",
+    "filename": "place_06_frame094_day_left.jpg",
+    "place_name": "Gardens Point 地点 #06 (Frame 094)",
+    "lat": -27.47612,
+    "lon": 153.02922,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_07",
+    "filename": "place_07_frame112_day_left.jpg",
+    "place_name": "Gardens Point 地点 #07 (Frame 112)",
+    "lat": -27.47594,
+    "lon": 153.02934,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_08",
+    "filename": "place_08_frame130_day_left.jpg",
+    "place_name": "Gardens Point 地点 #08 (Frame 130)",
+    "lat": -27.47576,
+    "lon": 153.02946,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_09",
+    "filename": "place_09_frame148_day_left.jpg",
+    "place_name": "Gardens Point 地点 #09 (Frame 148)",
+    "lat": -27.47558,
+    "lon": 153.02958,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_10",
+    "filename": "place_10_frame166_day_left.jpg",
+    "place_name": "Gardens Point 地点 #10 (Frame 166)",
+    "lat": -27.4754,
+    "lon": 153.0297,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_11",
+    "filename": "place_11_frame182_day_left.jpg",
+    "place_name": "Gardens Point 地点 #11 (Frame 182)",
+    "lat": -27.47522,
+    "lon": 153.02982,
+    "note": "QUT Gardens Point Walking day_left reference"
+  },
+  {
+    "id": "gp_12",
+    "filename": "place_12_frame195_day_left.jpg",
+    "place_name": "Gardens Point 地点 #12 (Frame 195)",
+    "lat": -27.47504,
+    "lon": 153.02994,
+    "note": "QUT Gardens Point Walking day_left reference"
+  }
+]
